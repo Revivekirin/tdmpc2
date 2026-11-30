@@ -64,3 +64,16 @@ def test_study_wrapper_binds_objectives_and_source_hashes(task):
     assert resolved["dynamics_objective"] == "multi_step_imagined_dynamics_consistency"
     assert resolved["q_gradient_input"] == "detached_imagined_latent_per_position"
     assert len(resolved["research_source_hashes"]) == 3
+
+
+def test_halfcheetah_pilot_audit_selects_one_complete_stream():
+    import run_halfcheetah_objective_matrix as wrapper
+    import run_dynamics_q as historical
+    config, _ = wrapper.configuration(
+        ROOT / "experiments/nsgym/configs/objective_matrix/halfcheetah-D.json")
+    identities = historical.identities(config)
+    selected = wrapper.select_audit_identity(identities, "torso_mass", 2., 42000001)
+    assert len(selected) == 1
+    assert selected[0]["parameter"] == "torso_mass"
+    with pytest.raises(ValueError, match="exactly one"):
+        wrapper.select_audit_identity(identities, "torso_mass", 3., 42000001)
