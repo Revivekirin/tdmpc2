@@ -9,6 +9,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tdmpc2"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments/nsgym/scripts"))
 from common import math
 from research.dynamics_shift.objectives import (
     DynamicsObjectiveConfig, imagined_multi_position_critic_loss,
@@ -175,14 +176,12 @@ def test_imagined_critic_adapter_updates_and_roundtrips(dynamics):
 @pytest.mark.parametrize("task", ["halfcheetah", "reacher"])
 @pytest.mark.parametrize("cell", ["B", "D"])
 def test_real_world_model_imagined_critic_one_update(task, cell):
-    pytest.importorskip("tensordict")
     if task == "halfcheetah":
         import run_halfcheetah_objective_matrix as runner
         import run_dynamics_q as historical
         config, _ = runner.configuration(
             Path(__file__).resolve().parents[1] /
             f"experiments/nsgym/configs/objective_matrix/halfcheetah-{cell}.json")
-        agent = historical.cpu_agent()
         observation_size, action_size = 17, 6
     else:
         import run_reacher_objective_matrix as runner
@@ -190,8 +189,9 @@ def test_real_world_model_imagined_critic_one_update(task, cell):
         config, _ = runner.contract(
             Path(__file__).resolve().parents[1] /
             f"experiments/nsgym/configs/objective_matrix/reacher-{cell}.json")
-        agent = historical.cpu_agent()
         observation_size, action_size = 10, 2
+    pytest.importorskip("tensordict")
+    agent = historical.cpu_agent()
     identity = dict(parameter="bthigh_damping" if task == "halfcheetah" else "joint0_damping",
                     severity=.5, adaptation_seed=config["adaptation_seeds"][0])
     old_threads = torch.get_num_threads()
