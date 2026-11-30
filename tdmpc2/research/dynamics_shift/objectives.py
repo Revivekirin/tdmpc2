@@ -42,7 +42,7 @@ class DynamicsObjectiveConfig:
         else:
             raise ValueError(f"Unsupported dynamics objective: {mode}")
         result = cls(mode, critic, *values)
-        if result.critic_objective != "replay_encoded_critic":
+        if result.critic_objective not in ("replay_encoded_critic", "imagined_multi_position_critic"):
             raise ValueError(f"Unsupported critic objective: {critic}")
         if type(result.rollout_horizon) is not int or result.rollout_horizon < 1:
             raise ValueError("Rollout horizon must be a positive integer")
@@ -51,7 +51,8 @@ class DynamicsObjectiveConfig:
             raise ValueError("Temporal discount must be finite and in (0, 1]")
         if result.normalization_mode not in ("horizon", "valid_steps"):
             raise ValueError("Unsupported dynamics normalization mode")
-        if result.dynamics_objective == cls.dynamics_objective and \
+        if result.dynamics_objective == cls.dynamics_objective and not \
+                result.critic_objective == "imagined_multi_position_critic" and \
                 (result.rollout_horizon != 1 or result.normalization_mode != "horizon"):
             raise ValueError("One-step dynamics requires horizon=1 and horizon normalization")
         return result
@@ -107,6 +108,44 @@ def replay_encoded_critic_loss(model, encoded_observation, action, target, cfg):
     logits = model.Q(encoded_observation.detach(), action, None, return_type='all')
     loss = torch.stack([math.soft_ce(head, target, cfg).mean() for head in logits]).mean()
     return loss, logits
+
+
+def imagined_multi_position_critic_loss(model, initial_latent, actions, targets, cfg,
+                                         temporal_discount, normalization_mode, valid_mask=None):
+    """Categorical one-step TD supervision at each detached imagined position.
+
+    `targets[k]` must come from the corresponding real transition's successor.
+    This function does not construct targets or update target Q. It leaves the
+    autoregressive dynamics graph intact for its own objective, but critic
+    backward cannot reach that graph through the detached Q inputs.
+    """
+    if actions.ndim != 3 or targets.ndim != 3 or initial_latent.ndim != 2 or \
+            targets.shape[:2] != actions.shape[:2] or targets.shape[-1] != 1 or \
+            initial_latent.shape[0] != actions.shape[1]:
+        raise ValueError("Expected latent [B,Z], actions [H,B,A], targets [H,B,1]")
+    if normalization_mode not in ("horizon", "valid_steps"):
+        raise ValueError("Unsupported critic normalization mode")
+    if valid_mask is None:
+        valid_mask = torch.ones(actions.shape[:2], device=actions.device, dtype=torch.bool)
+    if valid_mask.shape != actions.shape[:2] or valid_mask.device != actions.device:
+        raise ValueError("Valid mask must have shape [H,B] on the action device")
+    valid_mask = valid_mask.to(dtype=torch.bool)
+    if not valid_mask.any():
+        raise ValueError("Imagined critic requires a valid position")
+    latent = initial_latent.detach()
+    losses, logits = [], []
+    for step in range(actions.shape[0]):
+        if step:
+            with torch.no_grad():
+                latent = model.next(latent, actions[step - 1], None)
+        heads = model.Q(latent.detach(), actions[step], None, return_type='all')
+        # Mean over Q heads, as in replay_encoded_critic_loss; retain B here.
+        per_item = torch.stack([math.soft_ce(head, targets[step], cfg) for head in heads]).mean(0)
+        losses.append(temporal_discount ** step * (per_item.squeeze(-1) * valid_mask[step]).sum())
+        logits.append(heads)
+    denominator = (actions.shape[0] * actions.shape[1] if normalization_mode == "horizon"
+                   else valid_mask.sum())
+    return torch.stack(losses).sum() / denominator, torch.stack(logits)
 
 
 @dataclass(frozen=True)

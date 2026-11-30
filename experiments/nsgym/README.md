@@ -1,5 +1,7 @@
 # NS-Gym HalfCheetah experiments
 
+The [unified dynamics-shift study report](../../audits/research/phase0_d/study_report_final/STUDY_REPORT.md) is the authoritative research report. The [objective matrix configs](configs/objective_matrix/) cover HalfCheetah-v5 and Reacher-v5; A is the historical one-step baseline, and B/C/D are objective selections with full experiments NOT_RUN. Generate the resolved configs from the historical task contracts with `python experiments/nsgym/scripts/prepare_objective_matrix.py --task halfcheetah --output-dir <new-dir>` or `--task reacher`. The existing task runners document online arguments in [HalfCheetah](RUN_DYNAMICS_Q.md) and [Reacher](RUN_REACHER_DYNAMICS_Q.md). For new objective configs, use `scripts/run_halfcheetah_objective_matrix.py` or `scripts/run_reacher_objective_matrix.py` in place of the historical runner named in those guides. These thin bindings record the objective implementation hashes in each resolved run configuration. Real-checkpoint validation and matched-replay preparation remain required before a four-cell execution.
+
 This is a separate research entry point. No TD-MPC2 learning algorithm, adaptation implementation, existing environment factory, or training script has changed. Use `envs.nsgym.make_env(cfg)` explicitly for future NS-Gym runners. The existing `envs.make_env` continues to select only the original tasks; passing `nsgym-halfcheetah` to it is intentionally unsupported.
 
 ## Installation and version boundary

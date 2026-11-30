@@ -10,6 +10,8 @@ Official implementation of
 
 [[Website]](https://www.tdmpc2.com) [[Paper]](https://arxiv.org/abs/2310.16828) [[Models]](https://www.tdmpc2.com/models)  [[Dataset]](https://www.tdmpc2.com/dataset)
 
+Research navigation: the [NS-Gym HalfCheetah/Reacher home](experiments/nsgym/README.md) links to task contracts and reproduction commands. The [unified dynamics-shift study report](audits/research/phase0_d/study_report_final/STUDY_REPORT.md) records implementation status, historical evidence, and the planned 2×2 comparison. New matched-replay and online 2×2 results are NOT_RUN.
+
 ----
 
 **Announcement (Apr 2025): support for episodic tasks!**

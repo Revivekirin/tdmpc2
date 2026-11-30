@@ -11,7 +11,7 @@ from common import math
 from .audit import ParameterInvarianceAudit, equal_state
 from .objectives import (DEFAULT_OBJECTIVES, DynamicsObjectiveConfig,
                          MultiStepDynamicsConsistency, ObjectiveHooks,
-                         replay_encoded_critic_loss)
+                         imagined_multi_position_critic_loss, replay_encoded_critic_loss)
 from .replay import AdaptationReplayBuffer
 from .schedule import UpdateSchedule, expected_updates
 
@@ -25,14 +25,17 @@ class DynamicsCriticAdaptation:
     def __init__(self, agent, config, identity, *, objectives: ObjectiveHooks | None = None):
         objective_config = DynamicsObjectiveConfig.from_mapping(config)
         multi_step = objective_config.dynamics_objective == "multi_step_imagined_dynamics_consistency"
-        if multi_step and objectives is not None:
-            raise ValueError("Custom objective overrides are unsupported with multi-step dynamics")
-        if multi_step and objective_config.rollout_horizon > config['horizon']:
+        imagined_critic = objective_config.critic_objective == "imagined_multi_position_critic"
+        if (multi_step or imagined_critic) and objectives is not None:
+            raise ValueError("Custom objective overrides are unsupported with sequence objectives")
+        if (multi_step or imagined_critic) and objective_config.rollout_horizon > config['horizon']:
             raise ValueError("Rollout horizon cannot exceed the episode horizon")
         self.agent, self.model, self.config = agent, agent.model, dict(config)
         self.identity = dict(identity)
         self.objective_config = objective_config
         self.multi_step = multi_step
+        self.imagined_critic = imagined_critic
+        self.needs_sequences = multi_step or imagined_critic
         self.objectives = (ObjectiveHooks(MultiStepDynamicsConsistency(
             objective_config.rollout_horizon, objective_config.temporal_discount,
             objective_config.normalization_mode), replay_encoded_critic_loss)
@@ -62,6 +65,9 @@ class DynamicsCriticAdaptation:
         self.last_sample_steps = []
         self.last_sequence_steps = []
         self.sequence_skips = 0
+        self.sampled_real_transitions = self.sampled_sequence_windows = 0
+        self.sampled_sequence_transitions = 0
+        self.supervised_dynamics_positions = self.supervised_critic_positions = 0
         assert agent.cfg.num_bins > 1 and agent.cfg.num_q >= 2
 
     def fixed_state(self):
@@ -97,7 +103,7 @@ class DynamicsCriticAdaptation:
         self.transitions += 1
         self.last_metrics = {}
         if self.schedule.due(len(self.replay), self.transitions):
-            if self.multi_step and len(self.replay.contiguous_sequences(
+            if self.needs_sequences and len(self.replay.contiguous_sequences(
                     self.objective_config.rollout_horizon)) < self.config['batch_size']:
                 self.sequence_skips += 1
             else:
@@ -156,8 +162,42 @@ class DynamicsCriticAdaptation:
                 dyn = self.objectives.dynamics(self.model, initial_z, actions, targets, valid_mask)
         else:
             dyn = self.objectives.dynamics(self.model, z, action, next_z)
-        q, logits = self.objectives.critic(self.model, z, action, target, self.agent.cfg)
-        assert logits.shape == (self.agent.cfg.num_q, len(batch), self.agent.cfg.num_bins)
+        if self.imagined_critic:
+            if sequences is None:
+                raise ValueError("Imagined critic requires contiguous sequences")
+            if self.objective_config.rollout_horizon == 1:
+                if len(sequences) != len(batch) or any(len(w) != 1 or w[0] is not row
+                                                     for w, row in zip(sequences, batch)):
+                    raise ValueError("H=1 requires the shared transition batch")
+                initial_z, sequence_actions = z, action.unsqueeze(0)
+                q_targets = target.unsqueeze(0)
+                valid_mask = torch.ones((1, len(batch)), device=self.device, dtype=torch.bool)
+            else:
+                initial_z, sequence_actions, _, valid_mask = self._sequence_tensors(sequences)
+                successors = torch.stack([torch.stack([w[k]['next_observation'] for w in sequences])
+                                          for k in range(self.objective_config.rollout_horizon)]).to(self.device)
+                rewards = torch.tensor([[[w[k]['reward']] for w in sequences]
+                                        for k in range(self.objective_config.rollout_horizon)],
+                                       device=self.device, dtype=torch.float32)
+                terminals = torch.tensor([[[w[k]['terminated']] for w in sequences]
+                                          for k in range(self.objective_config.rollout_horizon)],
+                                         device=self.device, dtype=torch.float32)
+                assert all(w[k]['discount'] == float(self.agent.discount) for w in sequences
+                           for k in range(self.objective_config.rollout_horizon))
+                with torch.no_grad():
+                    next_latents = self.model.encode(successors.flatten(0, 1), None)
+                    q_targets = self.agent._td_target(next_latents, rewards.flatten(0, 1),
+                                                      terminals.flatten(0, 1), None).reshape_as(rewards)
+            q, position_logits = imagined_multi_position_critic_loss(
+                self.model, initial_z, sequence_actions, q_targets, self.agent.cfg,
+                self.objective_config.temporal_discount, self.objective_config.normalization_mode,
+                valid_mask)
+            logits = position_logits.permute(1, 0, 2, 3).reshape(
+                self.agent.cfg.num_q, -1, self.agent.cfg.num_bins)
+            target = q_targets.flatten(0, 1)
+        else:
+            q, logits = self.objectives.critic(self.model, z, action, target, self.agent.cfg)
+        assert logits.shape == (self.agent.cfg.num_q, target.shape[0], self.agent.cfg.num_bins)
         assert torch.isfinite(dyn) and torch.isfinite(q)
         return dyn, q, logits, target
 
@@ -170,7 +210,7 @@ class DynamicsCriticAdaptation:
         batch = self.replay.sample(self.rng, self.config['batch_size'])
         self.last_sample_steps = [r['global_step'] for r in batch]
         sequences = None
-        if self.multi_step:
+        if self.needs_sequences:
             horizon = self.objective_config.rollout_horizon
             sequences = ([(row,) for row in batch] if horizon == 1 else
                          self.replay.sample_sequences(self.rng, self.config['batch_size'], horizon))
@@ -207,6 +247,14 @@ class DynamicsCriticAdaptation:
                         expected_target = target_before[key].lerp(online[key], self.agent.cfg.tau)
                         assert torch.allclose(value, expected_target), 'Target Q did not follow original EMA'
             self.target_steps += 1
+            self.sampled_real_transitions += len(batch)
+            self.sampled_sequence_windows += len(sequences) if sequences is not None else 0
+            self.sampled_sequence_transitions += (len(sequences) * self.objective_config.rollout_horizon
+                                                  if sequences is not None else 0)
+            self.supervised_dynamics_positions += (len(batch) if not self.multi_step else
+                                                   len(sequences) * self.objective_config.rollout_horizon)
+            self.supervised_critic_positions += (len(batch) if not self.imagined_critic else
+                                                 len(sequences) * self.objective_config.rollout_horizon)
         finally:
             self.model.eval()
         self.assert_fixed()
@@ -242,25 +290,38 @@ class DynamicsCriticAdaptation:
                              transitions=self.transitions, dynamics_steps=self.dynamics_steps,
                              q_steps=self.q_steps, target_steps=self.target_steps,
                              rng=self.rng.getstate(), update_seconds=self.update_seconds)
-        if self.multi_step:
+        if self.needs_sequences:
             state['objective_configuration'] = self.objective_config.as_dict()
             state['sequence_skips'] = self.sequence_skips
+            state['sampling_counts'] = dict(real_transitions=self.sampled_real_transitions,
+                sequence_windows=self.sampled_sequence_windows,
+                sequence_transitions=self.sampled_sequence_transitions,
+                dynamics_positions=self.supervised_dynamics_positions,
+                critic_positions=self.supervised_critic_positions,
+                total_supervised_positions=self.supervised_dynamics_positions +
+                                           self.supervised_critic_positions)
         return deepcopy(state)
 
     def load_state_dict(self, state):
         saved_objective = state.get('objective_configuration')
-        if self.multi_step:
+        if self.needs_sequences:
             if saved_objective != self.objective_config.as_dict():
-                raise ValueError('Multi-step objective configuration mismatch or missing')
+                raise ValueError('Sequence objective configuration mismatch or missing')
         elif saved_objective is not None:
-            raise ValueError('Cannot load multi-step adaptation state into one-step adapter')
+            raise ValueError('Cannot load multi-step or imagined critic adaptation state into one-step adapter')
         self.dynamics_optimizer.load_state_dict(state['dynamics_optimizer'])
         self.q_optimizer.load_state_dict(state['q_optimizer'])
         self.replay = AdaptationReplayBuffer(deepcopy(state['replay']), maxlen=self.config['capacity'])
         for key in ('transitions', 'dynamics_steps', 'q_steps', 'target_steps', 'update_seconds'):
             setattr(self, key, state[key])
         self.rng.setstate(state['rng'])
-        self.sequence_skips = state.get('sequence_skips', 0) if self.multi_step else 0
+        self.sequence_skips = state.get('sequence_skips', 0) if self.needs_sequences else 0
+        counts = state.get('sampling_counts', {})
+        self.sampled_real_transitions = counts.get('real_transitions', 0)
+        self.sampled_sequence_windows = counts.get('sequence_windows', 0)
+        self.sampled_sequence_transitions = counts.get('sequence_transitions', 0)
+        self.supervised_dynamics_positions = counts.get('dynamics_positions', 0)
+        self.supervised_critic_positions = counts.get('critic_positions', 0)
         assert self.dynamics_steps == self.q_steps == self.target_steps
         self.assert_fixed()
 

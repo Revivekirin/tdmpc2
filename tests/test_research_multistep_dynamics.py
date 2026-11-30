@@ -122,7 +122,7 @@ def test_valid_mask_normalization_and_invalid_configurations():
     assert DynamicsObjectiveConfig.from_mapping(settings).as_dict() == settings
     with pytest.raises(ValueError):
         DynamicsObjectiveConfig.from_mapping({"rollout_horizon": 3})
-    for change in (dict(dynamics_objective="unknown"), dict(critic_objective="imagined_multi_position_critic"),
+    for change in (dict(dynamics_objective="unknown"), dict(critic_objective="unsupported_critic"),
                    dict(rollout_horizon=0),
                    dict(temporal_discount=0), dict(temporal_discount=float("nan")),
                    dict(normalization_mode="unknown")):
