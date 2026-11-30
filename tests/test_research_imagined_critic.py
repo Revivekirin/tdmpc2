@@ -170,3 +170,58 @@ def test_imagined_critic_adapter_updates_and_roundtrips(dynamics):
     restored_agent.model.load_state_dict(agent.model.state_dict())
     restored.load_state_dict(adapter.state_dict())
     assert restored.state_dict()["sampling_counts"] == adapter.state_dict()["sampling_counts"]
+
+
+@pytest.mark.parametrize("task", ["halfcheetah", "reacher"])
+@pytest.mark.parametrize("cell", ["B", "D"])
+def test_real_world_model_imagined_critic_one_update(task, cell):
+    pytest.importorskip("tensordict")
+    if task == "halfcheetah":
+        import run_halfcheetah_objective_matrix as runner
+        import run_dynamics_q as historical
+        config, _ = runner.configuration(
+            Path(__file__).resolve().parents[1] /
+            f"experiments/nsgym/configs/objective_matrix/halfcheetah-{cell}.json")
+        agent = historical.cpu_agent()
+        observation_size, action_size = 17, 6
+    else:
+        import run_reacher_objective_matrix as runner
+        import run_reacher_dynamics_q as historical
+        config, _ = runner.contract(
+            Path(__file__).resolve().parents[1] /
+            f"experiments/nsgym/configs/objective_matrix/reacher-{cell}.json")
+        agent = historical.cpu_agent()
+        observation_size, action_size = 10, 2
+    identity = dict(parameter="bthigh_damping" if task == "halfcheetah" else "joint0_damping",
+                    severity=.5, adaptation_seed=config["adaptation_seeds"][0])
+    old_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        adapter = DynamicsCriticAdaptation(agent, config, identity)
+        fixed = deepcopy(adapter.fixed_state())
+        observation = torch.linspace(-.2, .2, observation_size)
+        for index in range(75):
+            episode, step = divmod(index, config["horizon"])
+            action = torch.linspace(-.3, .3, action_size)
+            next_observation = observation + .001
+            adapter.replay.append(dict(observation=observation.clone(), action=action,
+                next_observation=next_observation.clone(), reward=.01 * step,
+                discount=float(agent.discount), terminated=False,
+                truncated=step + 1 == config["horizon"], episode=episode,
+                episode_step=step, global_step=index + 1))
+            observation = (torch.linspace(.1, .5, observation_size)
+                           if step + 1 == config["horizon"] else next_observation)
+        adapter.transitions = 75
+        adapter.update()
+        assert adapter.dynamics_steps == adapter.q_steps == adapter.target_steps == 1
+        assert adapter.sampled_sequence_windows == config["batch_size"]
+        assert adapter.supervised_critic_positions == config["batch_size"] * 3
+        assert adapter.supervised_dynamics_positions == config["batch_size"] * (3 if cell == "D" else 1)
+        assert all(len(window) == 3 and window[1] == window[0] + 1 and
+                   window[2] == window[1] + 1 for window in adapter.last_sequence_steps)
+        assert all(not (window[0] <= config["horizon"] <= window[-1])
+                   for window in adapter.last_sequence_steps)
+        for name, value in fixed.items():
+            torch.testing.assert_close(adapter.fixed_state()[name], value, rtol=0, atol=0)
+    finally:
+        torch.set_num_threads(old_threads)
