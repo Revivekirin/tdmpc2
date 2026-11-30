@@ -132,6 +132,10 @@ def imagined_multi_position_critic_loss(model, initial_latent, actions, targets,
     valid_mask = valid_mask.to(dtype=torch.bool)
     if not valid_mask.any():
         raise ValueError("Imagined critic requires a valid position")
+    if actions.shape[0] == 1 and valid_mask.all():
+        loss, logits = replay_encoded_critic_loss(
+            model, initial_latent, actions[0], targets[0], cfg)
+        return loss, logits.unsqueeze(0)
     latent = initial_latent.detach()
     losses, logits = [], []
     for step in range(actions.shape[0]):
