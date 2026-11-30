@@ -219,7 +219,9 @@ def test_real_world_model_imagined_critic_one_update(task, cell):
         assert adapter.supervised_dynamics_positions == config["batch_size"] * (3 if cell == "D" else 1)
         assert all(len(window) == 3 and window[1] == window[0] + 1 and
                    window[2] == window[1] + 1 for window in adapter.last_sequence_steps)
-        assert all(not (window[0] <= config["horizon"] <= window[-1])
+        # The reset boundary lies between global steps H and H+1; a window
+        # ending exactly at H is still a valid final transition.
+        assert all(not (window[0] <= config["horizon"] < window[-1])
                    for window in adapter.last_sequence_steps)
         for name, value in fixed.items():
             torch.testing.assert_close(adapter.fixed_state()[name], value, rtol=0, atol=0)
