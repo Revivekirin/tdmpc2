@@ -62,6 +62,9 @@ class HalfCheetah:
         import run_dynamics_q as runner
         import run_halfcheetah_objective_matrix as objective
 
+        # The historical CLI initializes these module globals before load_agent().
+        # This read-only entry point must do the same before restoring models.
+        runner.ttt.dependencies()
         self.args, self.runner = args, runner
         self.config, reference_config = objective.configuration(args.config)
         audit_path = args.audit / "audit.json"
