@@ -67,10 +67,40 @@ def differentiable_bank_loss(model, path: Path, sha256: str,
     return loss
 
 
+def first_order_pair(model, geometry: PredictorGeometry, path: Path, sha256: str,
+                     delta, *, batch_size: int = 256) -> dict[str, float]:
+    """Exact ± losses and first-order prediction for one fixed bank and delta.
+
+    The symmetric even response is a finite-difference curvature contribution,
+    not a Hessian eigenvalue or a proof of a local minimum.
+    """
+    radius = geometry.distance(delta)
+    geometry.verify(delta, radius)
+    loss = differentiable_bank_loss(model, path, sha256, batch_size=batch_size)
+    base_gradient_loss, dual, gradient = geometry.gradient_measurement(model, loss)
+    linear = sum(float((g.detach().double() * d.detach().double()).sum())
+                 for g, d in zip(gradient, delta))
+    base = score_bank(model, path, sha256, batch_size=batch_size).latent_mse
+    with predictor_perturbation(model, geometry, delta, radius):
+        plus = score_bank(model, path, sha256, batch_size=batch_size).latent_mse
+    with predictor_perturbation(model, geometry, tuple(-d for d in delta), radius):
+        minus = score_bank(model, path, sha256, batch_size=batch_size).latent_mse
+    odd = (plus - minus) / 2
+    even = (plus + minus) / 2 - base
+    return dict(radius=radius, base_loss=base, base_gradient_loss=base_gradient_loss,
+                geometry_gradient_norm=dual, first_order_term=linear,
+                plus_loss=plus, minus_loss=minus,
+                plus_change=plus-base, minus_change=minus-base,
+                odd_response=odd, even_response=even,
+                odd_nonlinear_residual=odd-linear,
+                first_order_bound=dual*radius)
+
+
 def evaluate_flatness(controller, descriptor, calibration: tuple[Path, str],
                       banks: list[tuple[str, Path, str]], radii: list[float], *,
                       directions: int = 8, seed: int = 0, steps: int = 10,
-                      starts: int = 2, batch_size: int = 256):
+                      starts: int = 2, batch_size: int = 256,
+                      ascent_trace: list[dict] | None = None):
     """Return paired rows, preserving this checkpoint's own downstream model."""
     model = controller.model
     if descriptor.task != "nsgym-halfcheetah" or not banks or directions < 1:
@@ -133,13 +163,19 @@ def evaluate_flatness(controller, descriptor, calibration: tuple[Path, str],
     record("baseline", 0.0, -1, 0, zeros)
     for radius in radii:
         geometry.verify(zeros, radius)
+        if radius == 0:
+            continue
         for direction_id in range(directions):
             direction = geometry.random_direction(model, seed + direction_id)
             for sign in (-1, 1):
                 delta = tuple(sign * radius * x for x in direction)
                 record("random", radius, direction_id, sign, delta)
+        trace = [] if ascent_trace is not None else None
         delta, optimum = maximize_loss(model, geometry, loss, radius,
-                                      steps=steps, starts=starts, seed=seed + directions)
+                                      steps=steps, starts=starts, seed=seed + directions,
+                                      trace=trace)
+        if ascent_trace is not None:
+            ascent_trace.extend(dict(radius=radius, **point) for point in trace)
         record("optimized", radius, -1, 1, delta, optimum)
     if (file_sha256(descriptor.path) != source_sha or model_hashes(model) != baseline_hashes
             or require_bank(calibration_path, calibration_sha) != calibration_path):

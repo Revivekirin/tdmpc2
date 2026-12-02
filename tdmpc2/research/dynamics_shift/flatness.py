@@ -66,8 +66,8 @@ class PredictorGeometry:
         return tuple((x * (s / norm)).to(device=p.device, dtype=p.dtype)
                      for x, s, p in zip(draws, self.scales, params))
 
-    def gradient_norm(self, model, loss: Callable[[], torch.Tensor]) -> tuple[float, float]:
-        """Return base loss and dual norm dL/d(radius) in this geometry."""
+    def gradient_measurement(self, model, loss: Callable[[], torch.Tensor]):
+        """Return base loss, geometry dual norm, and detached predictor gradient."""
         params = self.parameters(model)
         flags = [p.requires_grad for p in params]
         try:
@@ -82,7 +82,12 @@ class PredictorGeometry:
         dual = math.sqrt(len(params) * sum(
             (s * float(g.detach().double().norm())) ** 2
             for s, g in zip(self.scales, grads)))
-        return float(value.detach()), dual
+        return float(value.detach()), dual, tuple(g.detach().clone() for g in grads)
+
+    def gradient_norm(self, model, loss: Callable[[], torch.Tensor]) -> tuple[float, float]:
+        """Return base loss and dual norm dL/d(radius) in this geometry."""
+        value, dual, _ = self.gradient_measurement(model, loss)
+        return value, dual
 
 
 @contextmanager
@@ -112,7 +117,7 @@ def predictor_perturbation(model, geometry: PredictorGeometry, delta, radius: fl
 
 def maximize_loss(model, geometry: PredictorGeometry, loss: Callable[[], torch.Tensor],
                   radius: float, *, steps: int = 10, starts: int = 2,
-                  seed: int = 0, step_fraction: float = 0.25):
+                  seed: int = 0, step_fraction: float = 0.25, trace: list[dict] | None = None):
     """Projected gradient ascent in scaled coordinates; returns best sampled delta.
 
     This is a finite-compute calibration-bank maximum, not a global optimum.
@@ -144,6 +149,10 @@ def maximize_loss(model, geometry: PredictorGeometry, loss: Callable[[], torch.T
                 if score > best_loss:
                     best_loss = score
                     best_delta = tuple(d.detach().clone() for d in delta)
+                if trace is not None:
+                    trace.append(dict(start=start, iteration=iteration,
+                                      calibration_loss=score, best_calibration_loss=best_loss,
+                                      actual_radius=geometry.distance(delta)))
                 if iteration == steps or radius == 0:
                     continue
                 scaled_gradient = [s * g.detach().double() for s, g in zip(geometry.scales, grads)]

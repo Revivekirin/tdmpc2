@@ -15,9 +15,9 @@ from research.dynamics_shift.flatness import (  # noqa: E402
     PredictorGeometry, maximize_loss, predictor_perturbation,
 )
 from research.dynamics_shift.flatness_evaluation import (  # noqa: E402
-    differentiable_bank_loss, evaluate_flatness, score_bank,
+    differentiable_bank_loss, evaluate_flatness, first_order_pair, score_bank,
 )
-from research.dynamics_shift.checkpoints import model_hashes  # noqa: E402
+from research.dynamics_shift.checkpoints import load_checkpoint, model_hashes  # noqa: E402
 
 
 class Tiny(torch.nn.Module):
@@ -108,9 +108,13 @@ def test_projected_maximum_and_bank_integrity(tmp_path):
     base = score_bank(model, path, sha, batch_size=1).latent_mse
     assert float(callback().detach()) == pytest.approx(base)
     before = {key: value.clone() for key, value in model.state_dict().items()}
-    delta, maximum = maximize_loss(model, geometry, callback, .02, steps=4, starts=2, seed=4)
+    trace = []
+    delta, maximum = maximize_loss(model, geometry, callback, .02, steps=4, starts=2, seed=4,
+                                   trace=trace)
     geometry.verify(delta, .02)
     assert maximum >= base - 1e-12
+    assert len(trace) == 10 and trace[-1]["iteration"] == 4
+    assert all(point["actual_radius"] <= .02 + 1e-8 for point in trace)
     assert all(torch.equal(value, before[key]) for key, value in model.state_dict().items())
     with pytest.raises(ValueError, match="identity mismatch"):
         score_bank(model, path, "0" * 64)
@@ -122,6 +126,22 @@ def test_projected_maximum_and_bank_integrity(tmp_path):
     changed = hashlib.sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ValueError, match="boundary"):
         differentiable_bank_loss(model, path, changed)
+
+
+def test_first_order_and_even_response_on_quadratic_loss(tmp_path):
+    model = Tiny()
+    geometry = PredictorGeometry.from_model(model)
+    path, sha = bank(tmp_path)
+    direction = geometry.random_direction(model, 7)
+    delta = tuple(.003 * x for x in direction)
+    row = first_order_pair(model, geometry, path, sha, delta, batch_size=1)
+    assert row["radius"] == pytest.approx(.003)
+    assert row["odd_response"] == pytest.approx(row["first_order_term"], abs=1e-10)
+    assert row["odd_nonlinear_residual"] == pytest.approx(0, abs=1e-10)
+    assert row["even_response"] >= 0
+    assert row["plus_change"] == pytest.approx(
+        row["first_order_term"] + row["even_response"], abs=1e-10)
+    assert abs(row["first_order_term"]) <= row["first_order_bound"] + 1e-10
 
 
 def test_matched_rows_and_calibration_separation(tmp_path):
@@ -147,12 +167,35 @@ def test_matched_rows_and_calibration_separation(tmp_path):
     with pytest.raises(ValueError, match="distinct"):
         evaluate_flatness(controller, descriptor, (nominal, nominal_sha),
                           [("nominal", nominal, nominal_sha)], [.01], directions=1)
+    ascent = []
     rows = evaluate_flatness(controller, descriptor, (calibration, calibration_sha),
         [("nominal", nominal, nominal_sha), ("shifted", shifted, shifted_sha)],
-        [.01], directions=1, starts=1, steps=2, batch_size=1)
+        [0, .01], directions=1, starts=1, steps=2, batch_size=1,
+        ascent_trace=ascent)
     assert len(rows) == 8  # baseline, two random signs, optimized; each on two banks
+    assert len(ascent) == 3 and {point["radius"] for point in ascent} == {.01}
     assert {row["sign"] for row in rows if row["perturbation_kind"] == "random"} == {-1, 1}
     assert all(row["signed_loss_change"] == pytest.approx(
         row["perturbed_loss"] - row["base_loss"]) for row in rows)
     assert all(row["signed_loss_change"] == 0 for row in rows if row["perturbation_kind"] == "baseline")
     assert all(torch.equal(value, before[key]) for key, value in model.state_dict().items())
+
+
+def test_real_halfcheetah_predictor_isolation():
+    nominal = ROOT / "results/nsgym/nominal-server4-20261108-nohup-01/checkpoint-000750000"
+    snapshot = ROOT / ("results/nsgym/dynamics-only-750k-v1/runs/fixed-decision/"
+                       "bthigh_damping-k2-decision-seed42000001/snapshot-0003000.pt")
+    if not all(path.is_file() for path in (nominal / "model.pt", snapshot)):
+        pytest.skip("Historical HalfCheetah checkpoint unavailable")
+    model = load_checkpoint(nominal, snapshot).model
+    geometry = PredictorGeometry.from_model(model)
+    before = model_hashes(model)
+    direction = geometry.random_direction(model, 7)
+    with predictor_perturbation(model, geometry, tuple(0 * x for x in direction), 0):
+        assert model_hashes(model) == before
+    with predictor_perturbation(model, geometry, tuple(.001 * x for x in direction), .001):
+        changed = model_hashes(model)
+        assert changed["dynamics"] != before["dynamics"]
+        assert all(changed[key] == value for key, value in before.items()
+                   if key not in ("dynamics", "model"))
+    assert model_hashes(model) == before

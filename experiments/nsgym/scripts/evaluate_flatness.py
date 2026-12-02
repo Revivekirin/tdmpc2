@@ -31,7 +31,8 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--output", type=Path, required=True, help="New output directory")
     args = parser.parse_args(argv)
-    if not {"nominal", "shifted"} <= {row[0] for row in args.bank}:
+    if not all(any(row[0] == kind or row[0].startswith(kind + "_") for row in args.bank)
+               for kind in ("nominal", "shifted")):
         parser.error("Provide at least one nominal and one shifted held-out bank")
     if len({row[0] for row in args.bank}) != len(args.bank):
         parser.error("Bank labels must be unique")
@@ -52,9 +53,11 @@ def main(argv=None):
     else:
         selected = nominal
         controller = composer.compose("frozen")
+    ascent_trace = []
     rows = evaluate_flatness(controller, selected.descriptor, calibration, banks,
                              args.radius, directions=args.directions, seed=args.seed,
-                             steps=args.steps, starts=args.starts, batch_size=args.batch_size)
+                             steps=args.steps, starts=args.starts, batch_size=args.batch_size,
+                             ascent_trace=ascent_trace)
     # Evaluation completes before any output is created.
     args.output.mkdir(parents=True, exist_ok=False)
     csv_path = args.output / "measurements.csv"
@@ -62,6 +65,12 @@ def main(argv=None):
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+    trace_path = args.output / "ascent_trace.csv"
+    with trace_path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=("radius", "start", "iteration",
+            "calibration_loss", "best_calibration_loss", "actual_radius"))
+        writer.writeheader()
+        writer.writerows(ascent_trace)
     manifest = dict(status="PASS", task="nsgym-halfcheetah",
                     checkpoint=str(selected.descriptor.path.resolve()),
                     checkpoint_sha256=selected.descriptor.source_sha256,
@@ -77,6 +86,8 @@ def main(argv=None):
                     radii=args.radius, directions=args.directions, steps=args.steps,
                     starts=args.starts, rng_seed=args.seed, batch_size=args.batch_size,
                     measurement_rows=len(rows), csv_sha256=file_sha256(csv_path),
+                    ascent_trace_rows=len(ascent_trace),
+                    ascent_trace_sha256=file_sha256(trace_path),
                     source_sha256={str(Path(__file__).resolve()): file_sha256(Path(__file__)),
                         str((ROOT / "tdmpc2/research/dynamics_shift/flatness.py").resolve()):
                             file_sha256(ROOT / "tdmpc2/research/dynamics_shift/flatness.py"),
