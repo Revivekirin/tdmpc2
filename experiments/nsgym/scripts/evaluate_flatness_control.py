@@ -136,11 +136,22 @@ def _episode(agent, condition, seed, expected_multiplier):
         initial_sha = _hash_observation(obs)
         nominal_value = env.nominal_value
         total = 0.0
+        velocity_total = 0.0
+        velocity_count = 0
+        saturation_count = 0
+        action_count = 0
         with torch.no_grad():
             for step in range(1000):
                 action = agent.act(torch.as_tensor(obs, dtype=torch.float32),
                                    t0=(step == 0), eval_mode=True).detach().cpu().numpy()
-                obs, reward, terminated, truncated, _ = env.step(action)
+                if not np.isfinite(action).all():
+                    raise FloatingPointError("Nonfinite controller action")
+                saturation_count += int(np.count_nonzero(np.abs(action) >= .99))
+                action_count += action.size
+                obs, reward, terminated, truncated, info = env.step(action)
+                if "x_velocity" in info:
+                    velocity_total += float(info["x_velocity"])
+                    velocity_count += 1
                 if not (np.isfinite(obs).all() and math.isfinite(float(reward))):
                     raise FloatingPointError("Nonfinite control rollout")
                 if abs(env.readback() - nominal_value * expected_multiplier) > 1e-10:
@@ -152,7 +163,11 @@ def _episode(agent, condition, seed, expected_multiplier):
                     return dict(episode_return=total, episode_length=step + 1,
                                 initial_observation_sha256=initial_sha,
                                 nominal_damping=nominal_value,
-                                applied_damping=env.readback())
+                                applied_damping=env.readback(), terminated=False,
+                                truncated=True,
+                                mean_forward_velocity=(velocity_total/velocity_count
+                                                       if velocity_count else None),
+                                action_saturation=saturation_count/action_count)
         raise ValueError("HalfCheetah episode did not truncate")
     finally:
         env.close()
