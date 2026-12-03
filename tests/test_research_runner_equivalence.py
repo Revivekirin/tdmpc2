@@ -175,8 +175,14 @@ def test_runner_error_closes_environment_before_completion():
 def test_historical_runner_source_provenance_is_narrowly_compatible():
     current = {path:hashlib.sha256((PROJECT/path).read_bytes()).hexdigest()
                for path in PRE_RUNNER_MIGRATION_SHA256}
-    assert current == RUNNER_MIGRATION_SHA256
-    assert compatible_sources(PRE_RUNNER_MIGRATION_SHA256,current)
+    # Historical hashes describe immutable completed runs. The online SAM
+    # integration intentionally changes both experiment scripts, so old
+    # manifests must fail compatibility rather than silently pass.
+    changed_scripts = {'experiments/nsgym/scripts/run_dynamics_q.py',
+                       'experiments/nsgym/scripts/run_dynamics_only_ttt.py'}
+    assert {key for key in current if current[key] != RUNNER_MIGRATION_SHA256[key]} == changed_scripts
+    assert compatible_sources(PRE_RUNNER_MIGRATION_SHA256,RUNNER_MIGRATION_SHA256)
+    assert not compatible_sources(PRE_RUNNER_MIGRATION_SHA256,current)
     assert not compatible_sources({**PRE_RUNNER_MIGRATION_SHA256,
         'tdmpc2/tdmpc2.py':'old'}, {**current,'tdmpc2/tdmpc2.py':'changed'})
     changed = dict(current)
@@ -198,6 +204,7 @@ def test_reacher_resume_manifest_uses_its_own_source_set():
 
 def test_joint_one_original_update_matches_canonical_strategy_on_fixed_batch():
     """Exercise TDMPC2.update, including actor/target, with the same saved batch."""
+    pytest.importorskip('tensordict')
     from types import SimpleNamespace
     from common.scale import RunningScale
     from tdmpc2 import TDMPC2
@@ -279,6 +286,7 @@ def test_joint_one_original_update_matches_canonical_strategy_on_fixed_batch():
 
 def test_old_and_new_dynamics_q_collection_preserve_real_update_and_rng():
     """Compare the pre-migration 75-step loop with event-driven collection."""
+    pytest.importorskip('tensordict')
     import run_dynamics_q as dq_runner
     from common.dynamics_q import DynamicsQAdapter
 

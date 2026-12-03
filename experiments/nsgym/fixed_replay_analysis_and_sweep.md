@@ -15,7 +15,22 @@ Historical P1 outputs remain under their existing result directory. The new sour
 ## Status
 
 - P1-A: **PASS** locally from completed P1 artifacts. Final output: `results/nsgym/p1a-gradient-update-v2/`.
-- P1-B: **NOT_RUN** here. The local Torch environment lacks `tensordict`, which the nominal WorldModel checkpoint loader imports. The server4 sweep command below is ready; no additional-radius results are claimed.
+- P1-B: **PASS** on server4, copied to `results/nsgym/p1b-radius-sweep-v1/`. Three additional radii completed 50 updates; the development-only stop rule prevented the planned `0.3` arm.
+
+## P1-B observed results
+
+The copied output contains 150 ordered update rows, 18 milestone rows, 18 predictor/optimizer snapshots, and five figures with matching manifest SHA-256 values. The saved minibatch tape matches original P1 byte for byte; checkpoint, three training episodes, four development banks, ten evaluation banks, and the reference manifest all passed hash checks. All three completed arms started from exactly the saved Adam step-0 predictor with a fresh Adam state, ended at optimizer step 50, had finite parameters/updates, and did not clip gradients.
+
+| Arm | Development shifted H1 | Held-out nominal H1 | Held-out shifted H1 | Held-out nominal H3 | Held-out shifted H3 | Predictor gap from Adam |
+|---|---:|---:|---:|---:|---:|---:|
+| Stored Adam | 0.000438451 | 0.000513717 | **0.000279956** | 0.001816995 | **0.000746972** | 0 |
+| SAM `0.01` | 0.000442189 | 0.000514901 | 0.000280875 | 0.001815618 | 0.000749431 | 0.037609 |
+| SAM `0.03` | 0.000448822 | 0.000517286 | 0.000282826 | 0.001810464 | 0.000753650 | 0.108261 |
+| SAM `0.1` | 0.000464813 | 0.000521496 | 0.000291733 | **0.001782591** | 0.000760882 | 0.315722 |
+
+At radius `0.1`, shifted development H1 was **6.0124% worse** than stored Adam, exceeding the preregistered 5% threshold; `0.3` was therefore not run. The selected radius across original and completed SAM candidates stayed `1e-5`. The larger radii visibly changed the predictor trajectory, but shifted held-out H1/H3 worsened monotonically relative to Adam. Nominal H3 improved slightly while nominal H1 worsened. The step-50 curvature and Lanczos results are in `milestones.csv`; all recorded extreme eigenpairs passed their numerical residual criterion. These are fixed-bank prediction measurements for one training stream, not evidence about closed-loop return.
+
+The manifest records 13.425 seconds of main-run wall time and a PyTorch GPU peak allocation of 196,741,632 bytes (187.6 MiB). Wall time excludes figure rendering; peak allocation is not total device memory use.
 
 ## P1-A: what the original artifacts identify
 

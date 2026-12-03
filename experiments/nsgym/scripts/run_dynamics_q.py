@@ -71,7 +71,10 @@ def sources():
              Path(ttt.__file__), Path(evaluation.__file__),
              ttt.ROOT/'experiments/nsgym/scripts/training_support.py', ttt.DEFAULT,
              ttt.ROOT/'experiments/nsgym/configs/physical_severity_grid.yaml',
-             ttt.ROOT/'experiments/nsgym/configs/evaluation_seed_splits.yaml']
+             ttt.ROOT/'experiments/nsgym/configs/evaluation_seed_splits.yaml',
+             *[ttt.ROOT/'tdmpc2/research/dynamics_shift'/name for name in
+               ('dynamics_critic.py', 'predictor_update.py', 'objectives.py',
+                'replay.py', 'schedule.py', 'runner.py', 'audit.py')]]
     return {str(p.relative_to(ttt.ROOT)): digest(p) for p in paths}
 
 
@@ -142,6 +145,36 @@ def optimizer_record(adapter):
     return result
 
 
+def save_online_snapshot(out, agent, adapter, c, identity, metadata, initial_model_hash,
+                         auxiliary_hash, actual_parameter, nominal_parameter):
+    """Evaluation-only snapshot after an observed transition and its due updates."""
+    import torch
+    from training_support import tree_hash
+    assert adapter.dynamics_steps == adapter.q_steps == adapter.target_steps
+    assert adapter.dynamics_steps == adapter.schedule.expected_updates(adapter.transitions) - adapter.sequence_skips
+    adapter.assert_fixed()
+    state = adapter.state_dict()
+    payload = dict(identity=identity, configuration=c, checkpoint_sha256=ttt.SHA,
+        checkpoint_optimizer_sha256=metadata.get('optimizer_sha256'),
+        checkpoint_config=metadata['config'], model=agent.model.state_dict(), adapter=state,
+        fixed_hash=tree_hash(adapter.fixed_state()), initial_model_hash=initial_model_hash,
+        original_optimizer_hash=auxiliary_hash, source_hashes=sources(),
+        strategy=adapter.update_strategy, sam_radius=adapter.sam_radius,
+        transitions=adapter.transitions, predictor_optimizer_steps=adapter.dynamics_steps,
+        critic_optimizer_steps=adapter.q_steps, target_q_steps=adapter.target_steps,
+        replay_provenance=dict(size=len(adapter.replay), sha256=tree_hash(state['replay']),
+                               last_sample_steps=list(adapter.last_sample_steps),
+                               latest_transition=adapter.replay[-1]['global_step'] if adapter.replay else None),
+        physical_readback=dict(actual=float(actual_parameter), nominal=float(nominal_parameter),
+                               stage='pre_first_step' if adapter.transitions == 0 else 'post_step'),
+        resume='evaluation_only_no_environment_or_planner_state')
+    path = out/f'snapshot-{adapter.transitions:07d}.pt'
+    torch.save(payload, path)
+    restored = torch.load(path, map_location='cpu', weights_only=False)
+    assert tree_hash(restored) == tree_hash(payload)
+    return path
+
+
 def train_one(a, c, identity, out, budget):
     import numpy as np
     import torch
@@ -158,8 +191,13 @@ def train_one(a, c, identity, out, budget):
     ttt.seeded(identity['adaptation_seed'])
     initial_model_hash = tree_hash(agent.model.state_dict())
     auxiliary = deepcopy(ttt.aux_state(agent))
-    adapter = DynamicsQAdapter(agent, c, identity)
+    adapter = DynamicsQAdapter(agent, c, identity,
+        update_strategy=c.get('predictor_update_strategy', 'adam'), sam_radius=c.get('sam_radius', 0.))
     env = ttt.environment(c, identity_condition(identity), 'fixed')
+    milestones = [step for step in c.get('snapshot_budgets', [budget]) if step <= budget]
+    if budget not in milestones:
+        milestones.append(budget)
+    assert milestones == sorted(set(milestones))
     write(out/'manifest.json', dict(identity=identity, configuration=c, checkpoint_sha256=ttt.SHA,
         checkpoint_metadata=metadata, initial_model_hash=initial_model_hash,
         initial_fixed_hash=tree_hash(adapter.initial_fixed), original_optimizer_hash=tree_hash(auxiliary),
@@ -186,6 +224,9 @@ def train_one(a, c, identity, out, budget):
     runner = AdaptationRunner(env, action, observe, horizon=c['horizon'],
                               initial_seed=identity['adaptation_seed'], on_reset=reset)
     try:
+        if 0 in milestones:
+            save_online_snapshot(out, agent, adapter, c, identity, metadata,
+                initial_model_hash, tree_hash(auxiliary), env.readback(), env.nominal_value)
         with (out/'training.jsonl').open('x') as log:
             def record_step(event, metrics):
                 nonlocal episode_return
@@ -208,6 +249,9 @@ def train_one(a, c, identity, out, budget):
                     print(f'{name(identity)}: {step+1}/{budget}; dynamics={adapter.dynamics_steps}, Q={adapter.q_steps}', flush=True)
                 if term or trunc:
                     episodes.append(dict(episode=ep, steps=t+1, episode_return=episode_return))
+                if step+1 in milestones:
+                    save_online_snapshot(out, agent, adapter, c, identity, metadata,
+                        initial_model_hash, tree_hash(auxiliary), env.readback(), env.nominal_value)
             runner.run(budget,record_step,close_env=False)
         count = expected_updates(budget)
         assert adapter.dynamics_steps == adapter.q_steps == adapter.target_steps == count
@@ -215,15 +259,8 @@ def train_one(a, c, identity, out, budget):
         assert all(row['changed'] == (row['component'] in ('dynamics', 'q', 'target_q')) for row in invariance)
         assert equal_state(auxiliary, ttt.aux_state(agent)), 'Original optimizer/scale changed'
         assert all(torch.isfinite(p).all() for p in agent.model.parameters())
-        payload = dict(identity=identity, configuration=c, checkpoint_sha256=ttt.SHA,
-            checkpoint_config=metadata['config'], model=agent.model.state_dict(), adapter=adapter.state_dict(),
-            fixed_hash=tree_hash(adapter.fixed_state()), initial_model_hash=initial_model_hash,
-            original_optimizer_hash=tree_hash(auxiliary), source_hashes=sources(),
-            resume='evaluation_only_no_environment_or_planner_state')
         path = out/f'snapshot-{budget:07d}.pt'
-        torch.save(payload, path)
-        restored = torch.load(path, map_location=agent.device, weights_only=False)
-        assert tree_hash(restored) == tree_hash(payload)
+        payload = torch.load(path, map_location=agent.device, weights_only=False)
         assert digest(Path(a.checkpoint)/'model.pt') == ttt.SHA
         assert digest(Path(a.checkpoint)/'optimizers.pt') == metadata['optimizer_sha256']
         table(out/'parameter_invariance.csv', invariance)
@@ -232,6 +269,7 @@ def train_one(a, c, identity, out, budget):
             dynamics_steps=count, q_steps=count, total_optimizer_steps=count*2, target_steps=count,
             snapshot_sha256=digest(path), initial_model_hash=initial_model_hash,
             final_model_hash=tree_hash(agent.model.state_dict()), fixed_hash=payload['fixed_hash'],
+            snapshot_budgets=milestones,
             parameter_invariance=invariance, replay_size=len(adapter.replay),
             wall_seconds=time.perf_counter()-started, update_seconds=adapter.update_seconds,
             heldout_evaluation='NOT_RUN'))
@@ -343,7 +381,8 @@ def audit_runs(a, c):
         assert p['initial_model_hash'] == initial_hash
         assert p['original_optimizer_hash'] == m['original_optimizer_hash'] == tree_hash(ttt.aux_state(agent))
         agent.model.load_state_dict(nominal)
-        adapter = DynamicsQAdapter(agent, c, identity)
+        adapter = DynamicsQAdapter(agent, c, identity,
+            update_strategy=c.get('predictor_update_strategy', 'adam'), sam_radius=c.get('sam_radius', 0.))
         agent.model.load_state_dict(p['model'])
         adapter.assert_fixed()
         assert tree_hash(adapter.fixed_state()) == p['fixed_hash'] == d['fixed_hash'] == m['initial_fixed_hash']
@@ -386,9 +425,18 @@ def load_final(a, c, item):
     p = torch.load(item['snapshot'], map_location='cpu', weights_only=False)
     identity = {k: item[k] for k in ('parameter','severity','adaptation_seed','method','schedule')}
     assert p['identity'] == identity and p['configuration'] == c and p['checkpoint_sha256'] == ttt.SHA
+    if 'replay_provenance' in p:
+        assert sources_match(p['source_hashes']), 'Snapshot source hash mismatch'
+        from training_support import tree_hash
+        assert p['replay_provenance']['sha256'] == tree_hash(p['adapter']['replay'])
+        assert p['predictor_optimizer_steps'] == p['adapter']['dynamics_steps']
+        assert p['critic_optimizer_steps'] == p['adapter']['q_steps']
     agent, meta = ttt.load_agent(argparse.Namespace(checkpoint=a.checkpoint, synthetic=False))
     assert p['checkpoint_config'] == meta['config']
-    adapter = DynamicsQAdapter(agent, c, identity)
+    if p.get('checkpoint_optimizer_sha256') is not None:
+        assert p['checkpoint_optimizer_sha256'] == meta['optimizer_sha256']
+    adapter = DynamicsQAdapter(agent, c, identity,
+        update_strategy=c.get('predictor_update_strategy', 'adam'), sam_radius=c.get('sam_radius', 0.))
     agent.model.load_state_dict(p['model'])
     adapter.load_state_dict(p['adapter'])
     adapter.assert_fixed()
@@ -524,7 +572,7 @@ def fixture_smoke(a,c):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=['smoke','run','audit','evaluate','aggregate','status'])
+    p.add_argument('command', choices=['smoke','run','audit','evaluate','evaluate-snapshot','aggregate','status'])
     p.add_argument('--config',type=Path,default=DEFAULT)
     p.add_argument('--checkpoint',type=Path)
     p.add_argument('--reference',type=Path,help='Existing physical-severity-750k-v1')
@@ -533,6 +581,7 @@ def main():
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--smoke-result',type=Path)
     p.add_argument('--audit',type=Path)
+    p.add_argument('--snapshot',type=Path,help='Evaluation-only milestone snapshot')
     p.add_argument('--mode',choices=['prediction','shifted','nominal'])
     p.add_argument('--prediction',type=Path)
     p.add_argument('--shifted',type=Path)
@@ -546,8 +595,25 @@ def main():
     p.add_argument('--allow-shared-gpu',action='store_true')
     p.add_argument('--resume',action='store_true',help='Skip verified PASS children; archive incomplete children; no mid-stream resume')
     p.add_argument('--cpu-fixture',action='store_true',help='Smoke only: real Q math on synthetic CPU data, not physical/CUDA evidence')
+    p.add_argument('--predictor-strategy', choices=['adam', 'sam_adam'])
+    p.add_argument('--sam-radius', type=float)
+    p.add_argument('--snapshot-budgets', nargs='+', type=int)
     a = p.parse_args()
     c, reference = configuration(a.config)
+    if a.predictor_strategy is not None:
+        c['predictor_update_strategy'] = a.predictor_strategy
+    if a.sam_radius is not None:
+        c['sam_radius'] = a.sam_radius
+    if a.snapshot_budgets is not None:
+        c['snapshot_budgets'] = a.snapshot_budgets
+    strategy, radius = c.get('predictor_update_strategy', 'adam'), c.get('sam_radius', 0.)
+    if (strategy not in ('adam', 'sam_adam') or not math.isfinite(radius) or radius < 0 or
+            (strategy == 'adam' and radius != 0)):
+        p.error('Invalid predictor strategy or SAM radius')
+    budgets = c.get('snapshot_budgets')
+    if budgets is not None and (budgets != sorted(set(budgets)) or budgets[0] != 0 or
+                                budgets[-1] != c['transitions']):
+        p.error('Snapshot budgets must be sorted and span 0 through all transitions')
     if a.command == 'status':
         print(json.dumps(read(a.output/'completion.json') if (a.output/'completion.json').exists() else
                          dict(status='INCOMPLETE',completed_children=len(list(a.output.glob('*/completion.json')))),indent=2))
@@ -561,6 +627,7 @@ def main():
     needed = ['audit','prediction','shifted','ttt_final','joint_final'] if a.command=='aggregate' else ['checkpoint','reference','ttt_runs']
     if a.command=='audit': needed += ['runs']
     if a.command=='evaluate': needed += ['audit','mode']
+    if a.command=='evaluate-snapshot': needed += ['snapshot','mode']
     missing = [x for x in needed if getattr(a,x) is None]
     if missing: p.error('Required: '+', '.join('--'+x.replace('_','-') for x in missing))
     if a.command=='aggregate':
@@ -574,6 +641,22 @@ def main():
     baseline = preflight(a,reference)
     if a.command in ('smoke','run'):
         status = train(a,c)
+    elif a.command == 'evaluate-snapshot':
+        import torch
+        snapshot = torch.load(a.snapshot, map_location='cpu', weights_only=False)
+        identity = snapshot['identity']
+        assert snapshot['configuration'] == c and snapshot['checkpoint_sha256'] == ttt.SHA
+        item = dict(**identity, snapshot=str(a.snapshot.resolve()), snapshot_sha256=digest(a.snapshot))
+        result = evaluate_one(a,c,reference,baseline,item)
+        a.output.mkdir(parents=True,exist_ok=False)
+        write(a.output/'manifest.json',dict(mode=a.mode,identity=identity,
+            snapshot=item['snapshot'],snapshot_sha256=item['snapshot_sha256'],
+            checkpoint_sha256=ttt.SHA,source_hashes=sources(),configuration=c,
+            evaluation_seeds=c['evaluation_seeds']))
+        table(a.output/'heldout_results.csv',result)
+        write(a.output/'completion.json',dict(status='PASS',rows=len(result),
+            snapshot_transitions=snapshot.get('transitions'),heldout_leakage=False))
+        status = 'PASS'
     elif a.command=='audit':
         inventory, parameters = audit_runs(a,c)
         a.output.mkdir(parents=True,exist_ok=False)

@@ -14,6 +14,7 @@ from .objectives import (DEFAULT_OBJECTIVES, DynamicsObjectiveConfig,
                          imagined_multi_position_critic_loss, replay_encoded_critic_loss)
 from .replay import AdaptationReplayBuffer
 from .schedule import UpdateSchedule, expected_updates
+from .predictor_update import predictor_step
 
 
 class DynamicsCriticAdaptation:
@@ -22,7 +23,12 @@ class DynamicsCriticAdaptation:
     Q sees detached *actual* latents. It never trains encoder/dynamics/reward/pi.
     Observing an explicit final next observation avoids crossing reset boundaries.
     """
-    def __init__(self, agent, config, identity, *, objectives: ObjectiveHooks | None = None):
+    def __init__(self, agent, config, identity, *, objectives: ObjectiveHooks | None = None,
+                 update_strategy="adam", sam_radius=0.):
+        if (update_strategy not in ("adam", "sam_adam") or
+                not 0 <= sam_radius < float("inf") or
+                (update_strategy == "adam" and sam_radius != 0.)):
+            raise ValueError("Invalid predictor strategy or SAM radius")
         objective_config = DynamicsObjectiveConfig.from_mapping(config)
         multi_step = objective_config.dynamics_objective == "multi_step_imagined_dynamics_consistency"
         imagined_critic = objective_config.critic_objective == "imagined_multi_position_critic"
@@ -31,6 +37,7 @@ class DynamicsCriticAdaptation:
         if (multi_step or imagined_critic) and objective_config.rollout_horizon > config['horizon']:
             raise ValueError("Rollout horizon cannot exceed the episode horizon")
         self.agent, self.model, self.config = agent, agent.model, dict(config)
+        self.update_strategy, self.sam_radius = update_strategy, sam_radius
         self.identity = dict(identity)
         self.objective_config = objective_config
         self.multi_step = multi_step
@@ -134,7 +141,7 @@ class DynamicsCriticAdaptation:
         valid_mask = torch.ones(actions.shape[:2], device=self.device, dtype=torch.bool)
         return initial_z, actions, targets, valid_mask
 
-    def losses(self, batch, sequences=None):
+    def losses(self, batch, sequences=None, *, predictor_closure=False):
         obs, action, nxt = [torch.stack([r[k] for r in batch]).to(self.device)
                             for k in ('observation', 'action', 'next_observation')]
         reward, terminal = [torch.tensor([[r[k]] for r in batch], device=self.device, dtype=torch.float32)
@@ -146,6 +153,7 @@ class DynamicsCriticAdaptation:
             # Original method: real reward + gamma*(1-terminal)*min(two target heads).
             target = self.agent._td_target(next_z, reward, terminal, None)
         assert target.shape == reward.shape and torch.isfinite(target).all()
+        dynamics_inputs = None
         if self.multi_step:
             if sequences is None:
                 raise ValueError("Multi-step dynamics requires contiguous sequences")
@@ -157,11 +165,14 @@ class DynamicsCriticAdaptation:
                     raise ValueError("H=1 parity requires the shared transition batch")
                 dyn = self.objectives.dynamics(self.model, z, action.unsqueeze(0),
                                                next_z.unsqueeze(0))
+                dynamics_inputs = (z, action.unsqueeze(0), next_z.unsqueeze(0))
             else:
                 initial_z, actions, targets, valid_mask = self._sequence_tensors(sequences)
                 dyn = self.objectives.dynamics(self.model, initial_z, actions, targets, valid_mask)
+                dynamics_inputs = (initial_z, actions, targets, valid_mask)
         else:
             dyn = self.objectives.dynamics(self.model, z, action, next_z)
+            dynamics_inputs = (z, action, next_z)
         if self.imagined_critic:
             if sequences is None:
                 raise ValueError("Imagined critic requires contiguous sequences")
@@ -199,7 +210,16 @@ class DynamicsCriticAdaptation:
             q, logits = self.objectives.critic(self.model, z, action, target, self.agent.cfg)
         assert logits.shape == (self.agent.cfg.num_q, target.shape[0], self.agent.cfg.num_bins)
         assert torch.isfinite(dyn) and torch.isfinite(q)
-        return dyn, q, logits, target
+        if not predictor_closure:
+            return dyn, q, logits, target
+        first = True
+        def predictor_loss():
+            nonlocal first
+            if first:
+                first = False
+                return dyn
+            return self.objectives.dynamics(self.model, *dynamics_inputs)
+        return dyn, q, logits, target, predictor_loss
 
     def update(self):
         if self.evaluating:
@@ -225,11 +245,15 @@ class DynamicsCriticAdaptation:
         # original training dropout; target Q stays in eval-mode.
         self.model._Qs.train(True)
         try:
-            dyn, q, logits, target = self.losses(batch, sequences)
-            (self.config['consistency_coef'] * dyn).backward()
+            dyn, q, logits, target, predictor_loss = self.losses(
+                batch, sequences, predictor_closure=True)
+            trace = predictor_step(
+                self.dynamics_params, self.dynamics_optimizer, predictor_loss,
+                strategy=self.update_strategy, sam_radius=self.sam_radius,
+                consistency_coef=self.config['consistency_coef'],
+                clip_norm=self.config['dynamics_grad_clip'])
             assert all(p.grad is None for p in self.q_params), 'Dynamics loss leaked into Q'
-            dn = torch.nn.utils.clip_grad_norm_(self.dynamics_params, self.config['dynamics_grad_clip'], error_if_nonfinite=True)
-            self.dynamics_optimizer.step()
+            dn = trace.preclip_norm
             self.dynamics_optimizer.zero_grad(set_to_none=True)
             (self.config['value_coef'] * q).backward()
             assert all(p.grad is None for p in self.dynamics_params), 'Q loss leaked into dynamics'
@@ -287,6 +311,7 @@ class DynamicsCriticAdaptation:
     def state_dict(self):
         state = dict(dynamics_optimizer=self.dynamics_optimizer.state_dict(),
                              q_optimizer=self.q_optimizer.state_dict(), replay=list(self.replay),
+                             update_strategy=self.update_strategy, sam_radius=self.sam_radius,
                              transitions=self.transitions, dynamics_steps=self.dynamics_steps,
                              q_steps=self.q_steps, target_steps=self.target_steps,
                              rng=self.rng.getstate(), update_seconds=self.update_seconds)
@@ -303,6 +328,9 @@ class DynamicsCriticAdaptation:
         return deepcopy(state)
 
     def load_state_dict(self, state):
+        if (state.get('update_strategy', 'adam') != self.update_strategy or
+                state.get('sam_radius', 0.) != self.sam_radius):
+            raise ValueError('Predictor update strategy or SAM radius mismatch')
         saved_objective = state.get('objective_configuration')
         if self.needs_sequences:
             if saved_objective != self.objective_config.as_dict():

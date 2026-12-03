@@ -192,7 +192,7 @@ def load_checkpoint(
         resume_marker = payload.get("resume")
         _require_keys(identity, {"parameter", "severity", "adaptation_seed", "method"},
                       "Adaptation identity")
-        if "adapter" in payload and "model" not in payload:
+        if "adapter" in payload and "predictor" in payload["adapter"]:
             kind = "dynamics_only"
             _require_keys(payload, {"fixed_hash", "model_hash"}, "Dynamics-only snapshot")
             if not any(key in payload for key in ("configuration", "config")):
@@ -201,6 +201,12 @@ def load_checkpoint(
                           "Dynamics-only adapter")
             model = _model(config, nominal["model"])
             model._dynamics.load_state_dict(payload["adapter"]["predictor"], strict=True)
+            if "model" in payload:
+                saved = payload["model"]
+                current = model.state_dict()
+                if (set(saved) != set(current) or
+                        any(not torch.equal(saved[key].cpu(), current[key].cpu()) for key in current)):
+                    raise ValueError("Dynamics-only full model differs from nominal plus saved predictor")
             transitions = int(payload["adapter"]["counters"][1])
             optimizer_keys = ("adapter.optimizer",)
         elif "adapter" in payload and "model" in payload:

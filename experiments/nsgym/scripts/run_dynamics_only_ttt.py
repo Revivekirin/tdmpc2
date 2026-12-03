@@ -78,7 +78,10 @@ def settings(c, method, seed):
 
 def make_adapter(agent,c,method,seed):
     cls = DecisionAdapter if method=='decision' else EpisodeAdapter
-    return cls(agent.model, settings(c,method,seed),c['consistency_coef'],c['grad_clip'],seed=seed)
+    strategy = c.get('predictor_update_strategy','adam') if method!='frozen' else 'adam'
+    radius = c.get('sam_radius',0.) if method!='frozen' else 0.
+    return cls(agent.model, settings(c,method,seed),c['consistency_coef'],c['grad_clip'],seed=seed,
+               update_strategy=strategy,sam_radius=radius)
 
 
 def seeded(seed):
@@ -131,6 +134,9 @@ def source_hashes(a):
     paths=[Path(__file__),Path(a.config),Path(inspect.getfile(stage3a)),Path(inspect.getfile(decision_ttt)),Path(inspect.getfile(SeverityHalfCheetah))]
     core=Path(inspect.getfile(stage3a)).parents[1]
     paths += [core/'tdmpc2.py',core/'common/world_model.py',core/'envs/nsgym/halfcheetah.py',ROOT/'experiments/nsgym/configs/evaluation_seed_splits.yaml',ROOT/'experiments/nsgym/configs/physical_severity_grid.yaml']
+    paths += [ROOT/'tdmpc2/research/dynamics_shift'/name for name in
+              ('dynamics.py','decision.py','predictor_update.py','replay.py',
+               'schedule.py','runner.py','audit.py','objectives.py')]
     return {str(p.relative_to(ROOT)):digest(p) for p in paths}
 
 
@@ -204,10 +210,22 @@ def rollout(agent,adapter,c,cond,schedule,seed,env,episode,training):
     if training and adapter.in_episode: raise AssertionError('Expected completed episode')
 
 
-def snapshot(out,agent,adapter,c,identity,aux_before):
+def snapshot(out,agent,adapter,c,identity,aux_before,actual_parameter,nominal_parameter,source_hashes,
+             checkpoint_optimizer_sha256=None):
     adapter.assert_fixed()
     assert tree_hash(aux_state(agent))==aux_before
-    payload=dict(version=1,identity=identity,configuration=c,adapter=adapter.state_dict(),
+    state=adapter.state_dict()
+    payload=dict(version=1,identity=identity,configuration=c,adapter=state,
+        model=agent.model.state_dict(), source_hashes=source_hashes,
+        strategy=adapter.update_strategy,sam_radius=adapter.sam_radius,
+        transitions=adapter.transitions,predictor_optimizer_steps=adapter.gradient_steps,
+        critic_optimizer_steps=0,
+        replay_provenance=dict(size=len(adapter.replay),sha256=tree_hash(state['replay']),
+                               latest_transition=adapter.transitions if adapter.replay else None),
+        physical_readback=dict(actual=float(actual_parameter),nominal=float(nominal_parameter),
+                               stage='pre_first_step' if adapter.transitions==0 else 'post_step'),
+        resume='evaluation_only_no_environment_or_planner_state',
+        checkpoint_optimizer_sha256=checkpoint_optimizer_sha256,
         fixed_hash=tree_hash(adapter.fixed_state()),model_hash=tree_hash(agent.model.state_dict()),
         auxiliary_hash=aux_before,checkpoint_sha256=SHA if not identity['synthetic'] else None)
     path=out/f'snapshot-{adapter.transitions:07d}.pt'
@@ -228,10 +246,12 @@ def run_one(a,c,out,cond,method,schedule,seed):
         versions={k:__import__('importlib.metadata',fromlist=['version']).version(k) for k in ('torch','numpy','gymnasium','mujoco','ns_gym')},
         checkpoint_metadata=meta,initial_model_hash=initial,initial_fixed_hash=fixed,initial_auxiliary_hash=aux,
         agent_inputs=['observation','action','next_observation'],snapshot_resume='evaluation_only'))
-    snapshot(out,agent,adapter,c,identity,aux)
+    sources=source_hashes(a)
     step_rows=[];ep_rows=[]
     env=environment(c,cond,schedule)
     try:
+        snapshot(out,agent,adapter,c,identity,aux,env.readback(),env.nominal_value,sources,
+                 meta.get('optimizer_sha256'))
         js(out/'actuator_contract.json',dict(forcelimited=env.unwrapped.model.actuator_forcelimited.tolist(),
             forcerange=env.unwrapped.model.actuator_forcerange.tolist(),gear=env.unwrapped.model.actuator_gear.tolist(),
             ctrlrange=env.unwrapped.model.actuator_ctrlrange.tolist(),dt=env.unwrapped.dt))
@@ -239,7 +259,9 @@ def run_one(a,c,out,cond,method,schedule,seed):
             episode_rows=[]
             for row,obs,acts in rollout(agent,adapter,c,cond,schedule,seed,env,ep,True):
                 step_rows.append(row);episode_rows.append(row)
-                if adapter.transitions in c['snapshot_budgets']:snapshot(out,agent,adapter,c,identity,aux)
+                if adapter.transitions in c['snapshot_budgets']:
+                    snapshot(out,agent,adapter,c,identity,aux,env.readback(),env.nominal_value,sources,
+                             meta.get('optimizer_sha256'))
             np.savez_compressed(out/f'online-{ep:03d}.npz',observations=np.array(obs),actions=np.array(acts))
             ep_rows.append(dict(episode=ep,adaptation_seed=seed,online_return=sum(x['reward'] for x in episode_rows),steps=len(episode_rows)))
         adapter.assert_fixed(); assert tree_hash(aux_state(agent))==aux
@@ -256,6 +278,17 @@ def run_one(a,c,out,cond,method,schedule,seed):
 def evaluate_snapshot(a):
     payload=torch.load(a.snapshot,weights_only=False,map_location='cpu')
     c=payload['configuration'];identity=payload['identity']
+    if 'replay_provenance' in payload:
+        if payload['source_hashes']!=source_hashes(a):raise ValueError('Snapshot source hash mismatch')
+        if payload['replay_provenance']['sha256']!=tree_hash(payload['adapter']['replay']):
+            raise ValueError('Snapshot replay hash mismatch')
+        if payload['predictor_optimizer_steps']!=payload['adapter']['counters'][3]:
+            raise ValueError('Snapshot predictor step mismatch')
+        if not identity['synthetic'] and digest(Path(a.checkpoint)/'model.pt')!=payload['checkpoint_sha256']:
+            raise ValueError('Snapshot nominal checkpoint hash mismatch')
+        if (not identity['synthetic'] and payload.get('checkpoint_optimizer_sha256') is not None and
+                digest(Path(a.checkpoint)/'optimizers.pt')!=payload['checkpoint_optimizer_sha256']):
+            raise ValueError('Snapshot nominal optimizer hash mismatch')
     if identity['synthetic']!=a.synthetic: raise ValueError('Synthetic/real snapshot mismatch')
     out=Path(a.output);out.mkdir(parents=True,exist_ok=False)
     agent,_=load_agent(a);adapter=make_adapter(agent,c,identity['method'],identity['adaptation_seed'])
@@ -307,6 +340,13 @@ def evaluate_snapshot(a):
 
 
 def run_experiment(a,c):
+    parameter,severity,seed_filter=(getattr(a,key,None) for key in ('parameter','severity','seed'))
+    selected_conditions=[cond for cond in c['conditions'] if
+        (parameter is None or cond['parameter']==parameter) and
+        (severity is None or cond['severity']==severity)]
+    selected_seeds=[seed for seed in c['adaptation_seeds'] if seed_filter is None or seed==seed_filter]
+    if not selected_conditions or not selected_seeds:
+        raise ValueError('Selected condition or adaptation seed is outside the configured grid')
     root=Path(a.output)
     if a.resume:
         if not root.is_dir():raise ValueError(f'Resume output does not exist: {root}')
@@ -315,9 +355,9 @@ def run_experiment(a,c):
         root.mkdir(parents=True,exist_ok=False)
     current_sources=source_hashes(a) if a.resume else None
     skipped=[];restarted=[]
-    for cond in c['conditions']:
+    for cond in selected_conditions:
         for method in (c['methods'] if a.method=='all' else [a.method]):
-            for seed in c['adaptation_seeds']:
+            for seed in selected_seeds:
                 name=f"{cond['parameter']}-k{cond['severity']:g}-{method}-seed{seed}"
                 target=root/name
                 identity=dict(**cond,method=method,schedule=a.schedule,adaptation_seed=seed,synthetic=a.synthetic)
@@ -360,15 +400,29 @@ def main():
     p.add_argument('--config',default=str(DEFAULT));p.add_argument('--checkpoint',default=str(ROOT/'results/nsgym/nominal-server4-20261108-nohup-01/checkpoint-000750000'))
     p.add_argument('--output',required=True);p.add_argument('--method',choices=['all','frozen','decision','episode'],default='all')
     p.add_argument('--schedule',choices=['fixed','abrupt'],default='fixed')
+    p.add_argument('--parameter',choices=['bthigh_damping','torso_mass'])
+    p.add_argument('--severity',type=float)
+    p.add_argument('--seed',type=int)
     p.add_argument('--synthetic',action='store_true',help='CPU fixture only; smoke or evaluation of synthetic snapshots')
     p.add_argument('--snapshot');p.add_argument('--fixed-data',help='Original Frozen stage directory containing episodes.csv and raw NPZ')
     p.add_argument('--resume',action='store_true',help='Resume an incomplete run, preserving PASS conditions and archiving partial ones')
     p.add_argument('--dry-run',action='store_true')
+    p.add_argument('--predictor-strategy',choices=['adam','sam_adam'])
+    p.add_argument('--sam-radius',type=float)
+    p.add_argument('--snapshot-budgets',nargs='+',type=int)
     a=p.parse_args()
     if a.synthetic and a.command=='run':p.error('Synthetic is restricted to smoke')
     if a.resume and a.command!='run':p.error('--resume is supported only for run')
     if a.command=='evaluate' and not a.snapshot:p.error('--snapshot required')
     c=configuration(a)
+    if a.predictor_strategy is not None:c['predictor_update_strategy']=a.predictor_strategy
+    if a.sam_radius is not None:c['sam_radius']=a.sam_radius
+    if a.snapshot_budgets is not None:c['snapshot_budgets']=a.snapshot_budgets
+    if not 0 <= c.get('sam_radius',0.) < float('inf'):p.error('Invalid SAM radius')
+    if c.get('predictor_update_strategy','adam')=='adam' and c.get('sam_radius',0.)!=0.:
+        p.error('Adam requires a zero SAM radius')
+    if c['snapshot_budgets']!=sorted(set(c['snapshot_budgets'])) or c['snapshot_budgets'][0]!=0 or c['snapshot_budgets'][-1]!=c['horizon']*c['episodes_per_stream']:
+        p.error('Snapshot budgets must span 0 through the interaction budget')
     if a.dry_run:
         print(json.dumps(dict(command=a.command,configuration=c,synthetic=a.synthetic),indent=2));return
     dependencies()
