@@ -7,6 +7,7 @@ import torch
 
 from .audit import ParameterInvarianceAudit, equal_state
 from .objectives import one_step_dynamics_mse
+from .predictor_update import predictor_step
 from .replay import AdaptationReplayBuffer
 from .schedule import UpdateSchedule
 
@@ -73,10 +74,14 @@ def validate(settings):
 
 
 class DynamicsAdaptation:
-    def __init__(self, model, settings, consistency_coef, grad_clip_norm, seed=0):
+    def __init__(self, model, settings, consistency_coef, grad_clip_norm, seed=0,
+                 *, update_strategy="adam", sam_radius=0.):
         validate(settings)
         self.model, self.settings = model, settings
         self.coef, self.clip = consistency_coef, grad_clip_norm
+        if update_strategy not in ("adam", "sam_adam") or not 0 <= sam_radius < float("inf"):
+            raise ValueError('Invalid predictor update strategy or SAM radius.')
+        self.update_strategy, self.sam_radius = update_strategy, sam_radius
         self.replay = AdaptationReplayBuffer(maxlen=settings['capacity'])
         self.rng = random.Random(seed)
         self.schedule = UpdateSchedule(settings, 'update_every_decisions' if settings['mode'] == 'decision_ttt' else None)
@@ -137,14 +142,10 @@ class DynamicsAdaptation:
         started = time.perf_counter()
         for _ in range(count):
             batch = self.replay.sample(self.rng, self.settings['batch_size'])
-            before = [p.detach().clone() for p in self.params]
-            self.optimizer.zero_grad(set_to_none=True)
-            loss = self.loss(batch)
-            (self.coef * loss).backward()
-            norm = torch.nn.utils.clip_grad_norm_(self.params, self.clip, error_if_nonfinite=True)
-            self.optimizer.step()
-            delta = torch.sqrt(sum((p.detach()-q).square().sum() for p, q in zip(self.params, before)))
-            metrics.append([loss.item(), norm.item(), delta.item()])
+            trace = predictor_step(self.params, self.optimizer, lambda batch=batch: self.loss(batch),
+                                   strategy=self.update_strategy, sam_radius=self.sam_radius,
+                                   consistency_coef=self.coef, clip_norm=self.clip)
+            metrics.append([trace.loss, trace.preclip_norm, trace.displacement_norm])
             self.gradient_steps += 1
         self.optimizer.zero_grad(set_to_none=True)
         if self.device.type == 'cuda':
@@ -170,19 +171,25 @@ class DynamicsAdaptation:
 
     def state_dict(self):
         """Adapter state; environment/planner/global RNG are the runner's responsibility."""
-        return deepcopy(dict(version=1, settings=self.settings,
+        state = deepcopy(dict(version=1, settings=self.settings,
             predictor=self.model._dynamics.state_dict(),
             optimizer=self.optimizer.state_dict() if self.optimizer else None,
             replay=list(self.replay), rng=self.rng.getstate(),
             counters=(self.episodes, self.transitions, self.native_steps, self.gradient_steps),
             in_episode=self.in_episode, episode_predictor=getattr(self, 'episode_predictor', None),
             last_metrics=self.last_metrics, update_compute_time=self.update_compute_time))
+        if self.update_strategy != 'adam' or self.sam_radius != 0.:
+            state['predictor_update'] = dict(strategy=self.update_strategy, sam_radius=self.sam_radius)
+        return state
 
     def load_state_dict(self, state):
         ignored = {'native_budgets', 'output', 'fixed_data_collect'}
         controls = lambda s: {k: v for k, v in s.items() if k not in ignored}
         if state['version'] != 1 or controls(state['settings']) != controls(self.settings):
             raise ValueError('Adapter resume configuration mismatch.')
+        if state.get('predictor_update', dict(strategy='adam', sam_radius=0.)) != dict(
+                strategy=self.update_strategy, sam_radius=self.sam_radius):
+            raise ValueError('Predictor update strategy mismatch.')
         self.model._dynamics.load_state_dict(state['predictor'])
         if self.optimizer is not None:
             self.optimizer.load_state_dict(state['optimizer'])

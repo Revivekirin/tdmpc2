@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""P1: bounded 50-update fixed-replay Adam/SAM predictor experiment."""
+import argparse
+import csv
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tdmpc2"))
+
+
+def rows_csv(path, rows):
+    with path.open("x", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
+        writer.writeheader(); writer.writerows(rows)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--nominal", type=Path, required=True)
+    p.add_argument("--fixed-run", type=Path, required=True)
+    p.add_argument("--physical-root", type=Path, required=True)
+    p.add_argument("--heldout-root", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    p.add_argument("--lanczos-iterations", type=int, default=12)
+    args = p.parse_args(argv)
+    if args.output.exists() or args.lanczos_iterations < 2:
+        p.error("Output must be new and Lanczos iterations >= 2")
+    import numpy as np
+    import torch
+    from research.dynamics_shift.checkpoints import file_sha256, load_checkpoint, model_hashes
+    from research.dynamics_shift.composer import CheckpointComposer
+    from research.dynamics_shift.fixed_replay_trajectory import (MILESTONES, RADII, load_fixed_stream,
+        minibatch_tape, select_radius, validate_bank_partition)
+    from research.dynamics_shift.gradient_curvature import ParameterLayout, gradient, hvp, lanczos_extremes
+    from research.dynamics_shift.predictor_update import predictor_step
+    from research.dynamics_shift.update_geometry import encoded_batch, fresh_adam, predictor_loss, prepare_predictor
+    if args.device == "cuda" and not torch.cuda.is_available():
+        p.error("CUDA is unavailable")
+    torch.manual_seed(42000001)
+    started = time.perf_counter()
+    loaded = load_checkpoint(args.nominal, expected_task="nsgym-halfcheetah", expected_action_dim=6)
+    (obs, actions, next_obs), train_hashes = load_fixed_stream(
+        args.fixed_run, expected_checkpoint_sha256=loaded.descriptor.source_sha256)
+    tape, tape_hash = minibatch_tape(len(actions))
+    physical_index = json.loads((args.physical_root / "dataset_index.json").read_text())
+    frozen_index = json.loads((args.heldout_root / "dataset_index.json").read_text())
+    dev, held = [], []
+    for seed in (41000002, 41000003):
+        for severity, label in ((1., "nominal"), (2., "shifted")):
+            entries = [e for e in physical_index if e["seed"] == seed and e["source_step"] == 0
+                       and e["condition"] == dict(family="damping", parameter="bthigh_damping",
+                                                  severity=severity, schedule="fixed")]
+            if len(entries) != 1 or entries[0]["source"] != "nominal_primary_policy":
+                raise ValueError("Development bank protocol differs")
+            e = entries[0]; dev.append((seed, label, e["sha256"], args.physical_root/e["file"]))
+    for seed in range(43000012, 43000017):
+        for number, severity, label in ((2, 1., "nominal"), (5, 2., "shifted")):
+            filename = f"condition-{number:02d}-seed-{seed}.npz"
+            entries = [e for e in frozen_index if e["file"] == filename]
+            if len(entries) != 1 or entries[0]["seed"] != seed or entries[0]["source"] != "closed_loop_frozen" or \
+                    entries[0]["condition"] != dict(family="damping", parameter="bthigh_damping",
+                                                   severity=severity, schedule="fixed"):
+                raise ValueError("Held-out bank protocol differs")
+            held.append((seed, label, entries[0]["sha256"], args.heldout_root/filename))
+    validate_bank_partition(train_hashes, [(s,l,h) for s,l,h,_ in dev], [(s,l,h) for s,l,h,_ in held])
+    for _, _, sha, path in dev + held:
+        if file_sha256(path) != sha:
+            raise ValueError(f"Bank SHA-256 mismatch: {path}")
+    # All input identity checks happen before creating an output directory.
+    args.output.mkdir(parents=True)
+    np.save(args.output / "minibatch_tape.npy", tape, allow_pickle=False)
+    source = dict(status="RUNNING", nominal=str(args.nominal), checkpoint_sha256=loaded.descriptor.source_sha256,
+                  fixed_run=str(args.fixed_run), train_file_sha256=train_hashes,
+                  tape_sha256=tape_hash, tape_file_sha256=file_sha256(args.output/"minibatch_tape.npy"),
+                  development=[dict(seed=s,label=l,path=str(f),sha256=h) for s,l,h,f in dev],
+                  evaluation=[dict(seed=s,label=l,path=str(f),sha256=h) for s,l,h,f in held],
+                  radii=list(RADII), radius_selection="minimum shifted development H1 at update 50; smaller radius breaks ties",
+                  milestones=list(MILESTONES), expensive_geometry_milestones=[0,10,50],
+                  update_count=50, batch_size=64, tape_seed=42000001)
+    (args.output / "manifest.json").write_text(json.dumps(source, indent=2)+"\n")
+    controller = CheckpointComposer(loaded).compose("frozen")
+    model = controller.model.to(args.device)
+    layout = prepare_predictor(model)
+    fixed_hash = {k:v for k,v in model_hashes(model).items() if k not in ("model","dynamics")}
+    initial = deepcopy(model._dynamics.state_dict())
+    initial_flat = layout.flatten(tuple(p.detach().clone() for p in layout.parameters(model)))
+    # Frozen encodings make the step loss identical to DynamicsAdaptation.loss.
+    def encode_group(entries):
+        result = []
+        for seed,label,sha,path in entries:
+            with np.load(path, allow_pickle=False) as bank:
+                o = np.asarray(bank["observations"],dtype=np.float32)
+                a = np.asarray(bank["actions"],dtype=np.float32)
+            if len(o) != len(a)+1 or not np.isfinite(o).all() or not np.isfinite(a).all():
+                raise ValueError(f"Malformed bank: {path}")
+            result.append((seed,label,encoded_batch(model,o[:-1],a,o[1:]),o,a))
+        return result
+    dev_banks = encode_group(dev)
+    def h3(o,a):
+        from evaluate_objective_matrix_prediction import prediction_mse
+        return prediction_mse(model,o,a,args.device,max_horizon=3)[3]
+    def mean_h1(group,label):
+        with torch.no_grad():
+            return float(np.mean([float(predictor_loss(model,batch)) for _,name,batch,_,_ in group if name==label]))
+    geometry_batch = dev_banks[1][2]  # shifted physical calibration, seed 41000002
+    trajectories, milestones, dev_final = [], [], {}
+    for arm, radius in (("adam",0.),) + tuple((f"sam_{r:g}",r) for r in RADII):
+        model._dynamics.load_state_dict(initial)
+        optimizer = fresh_adam(model,lr=1e-4)
+        if optimizer.state:
+            raise AssertionError("Optimizer was not fresh")
+        if not torch.equal(layout.flatten(tuple(p.detach() for p in layout.parameters(model))), initial_flat):
+            raise AssertionError("Arms did not share the identical initial predictor")
+        if {id(p) for group in optimizer.param_groups for p in group["params"]} != \
+                {id(p) for p in layout.parameters(model)}:
+            raise AssertionError("Optimizer parameter set differs")
+        last_delta = torch.zeros_like(initial_flat)
+        last_before = None
+        def record(step):
+            row = dict(arm=arm,radius=radius,step=step,
+                       development_nominal_h1=mean_h1(dev_banks,"nominal"),
+                       development_shifted_h1=mean_h1(dev_banks,"shifted"))
+            if step in (0,10,50):
+                loss_fn=lambda: predictor_loss(model,geometry_batch)
+                value, g=gradient(model,loss_fn,layout); g=g.detach()
+                op=lambda v:hvp(model,loss_fn,v,layout)
+                pairs=lanczos_extremes(op,layout.size,k=1,iterations=args.lanczos_iterations,
+                                       seed=42000001,dtype=g.dtype,device=g.device,tolerance=1e-3)
+                d=last_delta
+                h=op(d) if step else torch.zeros_like(d)
+                row.update(geometry_loss=float(value.detach()),gradient_norm=float(g.norm()),
+                           directional_curvature=float(torch.dot(d,h)/d.square().sum()) if step and d.norm() else None,
+                           eigenspace_alignment=float(sum(torch.dot(d,x["vector"])**2 for x in pairs)/d.square().sum())
+                               if step and d.norm() else None,
+                           eigenvalues=[x["value"] for x in pairs],
+                           eigenpair_relative_residuals=[x["relative_residual"] for x in pairs],
+                           eigenpair_converged=[x["converged"] for x in pairs])
+                if step and last_before is not None:
+                    current=deepcopy(model._dynamics.state_dict())
+                    model._dynamics.load_state_dict(last_before)
+                    before_value,before_g=gradient(model,loss_fn,layout)
+                    before_h=hvp(model,loss_fn,d,layout)
+                    model._dynamics.load_state_dict(current)
+                    row.update(taylor_change=float(torch.dot(before_g.detach(),d)+.5*torch.dot(d,before_h)),
+                               measured_change=float(value.detach()-before_value.detach()))
+            milestones.append(row)
+            torch.save(dict(step=step,arm=arm,radius=radius,predictor=deepcopy(model._dynamics.state_dict()),
+                            optimizer=deepcopy(optimizer.state_dict()),tape_sha256=tape_hash),
+                       args.output/f"snapshot-{arm}-{step:02d}.pt")
+        record(0)
+        for index,indices in enumerate(tape,1):
+            batch=encoded_batch(model,obs[indices],actions[indices],next_obs[indices])
+            last_before=deepcopy(model._dynamics.state_dict()) if index in (10,50) else None
+            if args.device=="cuda": torch.cuda.synchronize()
+            trace=predictor_step(layout.parameters(model),optimizer,lambda batch=batch:predictor_loss(model,batch),
+                                 strategy="adam" if radius==0 else "sam_adam",sam_radius=radius,
+                                 consistency_coef=1.,clip_norm=10.,capture_displacement=True)
+            if args.device=="cuda": torch.cuda.synchronize()
+            last_delta=trace.displacement
+            current=layout.flatten(tuple(p.detach() for p in layout.parameters(model)))
+            if trace.optimizer_steps!=index:
+                raise AssertionError("Adam state did not advance exactly once")
+            trajectories.append(dict(arm=arm,radius=radius,step=index,training_batch_loss=trace.loss,
+                raw_gradient_norm=trace.raw_gradient_norm,
+                clipped_gradient_norm=trace.clipped_gradient_norm,sam_second_gradient_norm=trace.sam_gradient_norm,
+                epsilon_norm=trace.epsilon_norm,displacement_norm=trace.displacement_norm,
+                update_norm=trace.displacement_norm,update_cosine=trace.update_cosine,
+                cumulative_displacement=float((current-initial_flat).norm()),
+                optimizer_steps=trace.optimizer_steps,wall_seconds=trace.wall_time))
+            if index in MILESTONES: record(index)
+        if {k:v for k,v in model_hashes(model).items() if k not in ("model","dynamics")}!=fixed_hash:
+            raise AssertionError("Frozen model component changed")
+        dev_final[radius]=milestones[-1]["development_shifted_h1"] if radius else None
+    selected=select_radius({r:dev_final[r] for r in RADII})
+    # Selection is frozen before any final held-out prediction is evaluated.
+    source["selected_radius"] = selected
+    (args.output / "manifest.json").write_text(json.dumps(source,indent=2)+"\n")
+    eval_banks=encode_group(held)
+    for row in milestones:
+        snapshot=torch.load(args.output/f"snapshot-{row['arm']}-{row['step']:02d}.pt",
+                            map_location=args.device,weights_only=False)
+        model._dynamics.load_state_dict(snapshot["predictor"])
+        row.update(nominal_h1=mean_h1(eval_banks,"nominal"),shifted_h1=mean_h1(eval_banks,"shifted"),
+                   nominal_h3=float(np.mean([h3(o,a) for _,label,_,o,a in eval_banks if label=="nominal"])),
+                   shifted_h3=float(np.mean([h3(o,a) for _,label,_,o,a in eval_banks if label=="shifted"])))
+    rows_csv(args.output/"updates.csv",trajectories)
+    rows_csv(args.output/"milestones.csv",milestones)
+    source.update(status="PASS",selected_radius=selected,wall_seconds=time.perf_counter()-started,
+                  gpu_peak_bytes=torch.cuda.max_memory_allocated() if args.device=="cuda" else None)
+    (args.output/"manifest.json").write_text(json.dumps(source,indent=2)+"\n")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    for filename,kind,fields,ylabel in (("updates.png",trajectories,("raw_gradient_norm","sam_second_gradient_norm","displacement_norm","update_cosine"),"Parameter geometry"),
+                                        ("training_loss.png",trajectories,("training_batch_loss",),"Fixed replay training loss"),
+                                        ("losses.png",milestones,("nominal_h1","shifted_h1","nominal_h3","shifted_h3"),"Held-out latent MSE"),
+                                        ("curvature.png",milestones,("directional_curvature","eigenspace_alignment"),"Development geometry")):
+        fig,axes=plt.subplots(len(fields),1,figsize=(8,3*len(fields)),sharex=True)
+        for ax,field in zip(axes,fields):
+            for arm in ("adam",)+tuple(f"sam_{r:g}" for r in RADII):
+                items=[x for x in kind if x["arm"]==arm and x.get(field) is not None]
+                ax.plot([x["step"] for x in items],[x[field] for x in items],marker="o",label=arm)
+            ax.set_ylabel(field);ax.grid(alpha=.2);ax.legend()
+        axes[-1].set_xlabel("Fixed-replay update")
+        fig.suptitle(ylabel);fig.tight_layout();fig.savefig(args.output/filename,dpi=160);plt.close(fig)
+
+
+if __name__=="__main__": main()
