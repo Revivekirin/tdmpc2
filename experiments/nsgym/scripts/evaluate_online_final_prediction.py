@@ -27,7 +27,11 @@ def main():
     parser.add_argument("--frozen", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--evaluation-seed-count", type=int, default=20)
     args = parser.parse_args()
+    if not 1 <= args.evaluation_seed_count <= 20:
+        parser.error("Evaluation seed count must be 1..20")
+    seeds = list(range(43000001, 43000001 + args.evaluation_seed_count))
     if args.method == "Frozen" and args.snapshot is not None or args.method != "Frozen" and args.snapshot is None:
         parser.error("Frozen has no adaptation snapshot; adaptive methods require one")
     loaded = load_checkpoint(args.checkpoint, args.snapshot, expected_task="nsgym-halfcheetah", expected_action_dim=6)
@@ -56,7 +60,7 @@ def main():
         banks[key] = entry
     rows = []
     with torch.inference_mode():
-        for seed in range(43000001, 43000021):
+        for seed in seeds:
             entry = banks[(args.parameter, args.severity, seed)]
             if entry["source"] != "closed_loop_frozen" or entry["condition"]["schedule"] != "fixed":
                 raise ValueError("Unexpected frozen bank protocol")
@@ -73,7 +77,7 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
     manifest = dict(status="PASS", method=args.method, parameter=args.parameter, severity=args.severity,
-                    adaptation_seed=args.adaptation_seed, evaluation_seeds=list(range(43000001, 43000021)),
+                    adaptation_seed=args.adaptation_seed, evaluation_seeds=seeds,
                     checkpoint_sha256=loaded.descriptor.nominal_sha256,
                     snapshot_sha256=loaded.descriptor.source_sha256 if args.snapshot else None,
                     bank_index_sha256=file_sha256(index_path), prediction_sha256=file_sha256(args.output / "prediction.csv"),

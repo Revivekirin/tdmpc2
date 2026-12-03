@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 METHODS = ("Frozen", "D-Adam", "D-SAM", "DQ-Adam", "DQ-SAM")
-SEEDS = tuple(range(43000001, 43000021))
+ALL_SEEDS = tuple(range(43000001, 43000021))
 ADAPT = (42000001, 42000002, 42000003)
 
 
@@ -51,11 +51,17 @@ def main():
     parser.add_argument("--evaluation", type=Path, required=True)
     parser.add_argument("--results", type=Path, default=Path("results/nsgym"))
     parser.add_argument("--bootstrap", type=int, default=5000)
+    parser.add_argument("--evaluation-seed-count", type=int, default=20)
     args = parser.parse_args()
     if args.bootstrap < 1000:
         parser.error("At least 1000 bootstrap replicates required")
+    if args.evaluation_seed_count not in (5, 20):
+        parser.error("This report supports the five-seed exploratory or 20-seed full protocol")
+    seeds = ALL_SEEDS[:args.evaluation_seed_count]
+    reduced = args.evaluation_seed_count == 5
     root = args.evaluation
-    if not (root / "final_heldout_protocol.txt").is_file():
+    marker = "final_heldout_5seed_protocol.txt" if reduced else "final_heldout_protocol.txt"
+    if not (root / marker).is_file():
         raise ValueError("Not a final held-out evaluation directory")
     output = root / "analysis"
     if output.exists():
@@ -81,18 +87,20 @@ def main():
                         episode_return=value, source=str(source)))
 
     for row in read_csv(frozen / "episodes.csv"):
+        if int(row["seed"]) not in seeds:
+            continue
         add("Frozen", row["parameter"], float(row["severity"]), 0, int(row["seed"]),
             "shifted", ret(row, "episode_return"), frozen / "episodes.csv")
     conditions = sorted({(x["parameter"], x["severity"]) for x in raw})
     if (len(conditions) != 12 or
             {s for p, s in conditions if p == "bthigh_damping"} != {0.5, 0.75, 1.0, 1.25, 1.5, 2.0} or
             {s for p, s in conditions if p == "torso_mass"} != {0.5, 0.75, 1.0, 1.25, 1.5, 2.0} or
-            len(raw) != 240):
+            len(raw) != 12 * len(seeds)):
         raise ValueError("Frozen condition or evaluation-seed coverage differs")
     for parameter, severity in conditions:
         nominal = {int(r["seed"]): ret(r, "episode_return") for r in read_csv(frozen / "episodes.csv")
                    if r["parameter"] == parameter and float(r["severity"]) == 1.0}
-        for seed in SEEDS:
+        for seed in seeds:
             add("Frozen", parameter, severity, 0, seed, "nominal", nominal[seed], frozen / "episodes.csv")
         s = f"{severity:g}"
         outer = f"{severity:.1f}" if severity in (1.0, 2.0) else s
@@ -103,25 +111,37 @@ def main():
             sources = [
                 ("D-Adam", "shifted", historical_d / legacy_d, "shifted.csv", "decision_return"),
                 ("DQ-Adam", "shifted", historical_dq / legacy_q, "shifted.csv", "episode_return"),
-                ("D-SAM", "shifted", root / "d-sam" / stem, "heldout_episodes.csv", "episode_return"),
-                ("D-SAM", "nominal", root / "d-sam" / stem, "heldout_episodes.csv", "episode_return"),
-                ("D-Adam", "nominal", root / "d-adam-nominal" / stem, "heldout_episodes.csv", "episode_return"),
-                ("DQ-SAM", "shifted", root / "dq-sam/shifted" / stem, "heldout_results.csv", "episode_return"),
-                ("DQ-SAM", "nominal", root / "dq-sam/nominal" / stem, "heldout_results.csv", "episode_return"),
-                ("DQ-Adam", "nominal", root / "dq-adam-nominal" / stem, "heldout_results.csv", "episode_return"),
             ]
+            if reduced:
+                sources += [(method, kind, root / "control" / method.lower() / kind / stem,
+                             "heldout_results.csv", "episode_return")
+                            for method, kinds in (("D-SAM", ("shifted", "nominal")),
+                                                  ("D-Adam", ("nominal",)),
+                                                  ("DQ-SAM", ("shifted", "nominal")),
+                                                  ("DQ-Adam", ("nominal",)))
+                            for kind in kinds]
+            else:
+                sources += [
+                    ("D-SAM", "shifted", root / "d-sam" / stem, "heldout_episodes.csv", "episode_return"),
+                    ("D-SAM", "nominal", root / "d-sam" / stem, "heldout_episodes.csv", "episode_return"),
+                    ("D-Adam", "nominal", root / "d-adam-nominal" / stem, "heldout_episodes.csv", "episode_return"),
+                    ("DQ-SAM", "shifted", root / "dq-sam/shifted" / stem, "heldout_results.csv", "episode_return"),
+                    ("DQ-SAM", "nominal", root / "dq-sam/nominal" / stem, "heldout_results.csv", "episode_return"),
+                    ("DQ-Adam", "nominal", root / "dq-adam-nominal" / stem, "heldout_results.csv", "episode_return"),
+                ]
             for method, kind, directory, filename, value_key in sources:
                 completed(directory)
                 path = directory / filename
                 rows = read_csv(path)
-                if directory in (root / "d-sam" / stem, root / "d-adam-nominal" / stem):
+                if not reduced and directory in (root / "d-sam" / stem, root / "d-adam-nominal" / stem):
                     rows = [r for r in rows if r["kind"] == kind]
-                if len(rows) != 20:
-                    raise ValueError(f"Expected 20 episodes: {path}, {kind}")
+                rows = [r for r in rows if int(r.get("evaluation_seed", r.get("seed"))) in seeds]
+                if len(rows) != len(seeds):
+                    raise ValueError(f"Expected {len(seeds)} episodes: {path}, {kind}")
                 for row in rows:
                     seed = int(row.get("evaluation_seed", row.get("seed")))
                     add(method, parameter, severity, adapt, seed, kind, ret(row, value_key), path)
-    expected = len(conditions) * 20 * (2 + 4 * 3 * 2)
+    expected = len(conditions) * len(seeds) * (2 + 4 * 3 * 2)
     if len(data) != expected:
         raise ValueError(f"Episode coverage differs: {len(data)} vs {expected}")
 
@@ -129,17 +149,17 @@ def main():
     method_rows, paired_rows, nominal_rows = [], [], []
     for parameter, severity in conditions:
         for kind in ("shifted", "nominal"):
-            frozen_vector = np.array([data[parameter, severity, "Frozen", 0, seed, kind] for seed in SEEDS])
+            frozen_vector = np.array([data[parameter, severity, "Frozen", 0, seed, kind] for seed in seeds])
             for method in METHODS:
                 matrix = (frozen_vector[None, :] if method == "Frozen" else
                           np.array([[data[parameter, severity, method, adapt, seed, kind]
-                                     for seed in SEEDS] for adapt in ADAPT]))
+                                     for seed in seeds] for adapt in ADAPT]))
                 adaptation_means = matrix.mean(axis=1)
                 if method == "Frozen":
-                    draws = frozen_vector[rng.integers(0, 20, (args.bootstrap, 20))].mean(axis=1)
+                    draws = frozen_vector[rng.integers(0, len(seeds), (args.bootstrap, len(seeds)))].mean(axis=1)
                 else:
                     clusters = rng.integers(0, 3, (args.bootstrap, 3, 1))
-                    episodes = rng.integers(0, 20, (args.bootstrap, 3, 20))
+                    episodes = rng.integers(0, len(seeds), (args.bootstrap, 3, len(seeds)))
                     draws = matrix[clusters, episodes].mean(axis=(1, 2))
                 mean_lo, mean_hi = np.quantile(draws, [0.025, 0.975])
                 method_rows.append(dict(parameter=parameter, severity=severity, kind=kind, method=method,
@@ -165,10 +185,10 @@ def main():
                 for sam, adam in (("D-SAM", "D-Adam"), ("DQ-SAM", "DQ-Adam")):
                     diff = np.array([[data[parameter, severity, sam, adapt, seed, kind] -
                                       data[parameter, severity, adam, adapt, seed, kind]
-                                      for seed in SEEDS] for adapt in ADAPT])
+                                      for seed in seeds] for adapt in ADAPT])
                     # Resample adaptation clusters and paired evaluation seeds within each selected cluster.
                     clusters = rng.integers(0, 3, (args.bootstrap, 3, 1))
-                    episodes = rng.integers(0, 20, (args.bootstrap, 3, 20))
+                    episodes = rng.integers(0, len(seeds), (args.bootstrap, 3, len(seeds)))
                     draws = diff[clusters, episodes].mean(axis=(1, 2))
                     lo, hi = np.quantile(draws, [0.025, 0.975])
                     paired_rows.append(dict(parameter=parameter, severity=severity, sam=sam, adam=adam,
@@ -187,7 +207,7 @@ def main():
                 completed(directory)
                 source = directory / "prediction.csv"
                 rows = read_csv(source)
-                if len(rows) != 40 or {(int(r["evaluation_seed"]), int(r["horizon"])) for r in rows} != {(s, h) for s in SEEDS for h in (1, 3)}:
+                if len(rows) != 2 * len(seeds) or {(int(r["evaluation_seed"]), int(r["horizon"])) for r in rows} != {(s, h) for s in seeds for h in (1, 3)}:
                     raise ValueError(f"Prediction coverage differs: {directory}")
                 prediction_rows.extend(rows)
                 prediction_sources.add(source)
@@ -211,6 +231,7 @@ def main():
     checkpoint = args.results / "nominal-server4-20261108-nohup-01/checkpoint-000750000"
     (output / "manifest.json").write_text(json.dumps(dict(status="PASS", conditions=len(conditions),
         raw_episodes=len(raw), prediction_rows=len(prediction_rows), bootstrap=args.bootstrap,
+        evaluation_seeds=seeds, full_20_seed_protocol=not reduced,
         nominal_model_sha256=sha256(checkpoint / "model.pt"),
         nominal_optimizer_sha256=sha256(checkpoint / "optimizers.pt"),
         frozen_bank_index_sha256=sha256(frozen / "dataset_index.json"),
