@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import hashlib
+import csv
 import json
 import random
 from pathlib import Path
 
 import numpy as np
+import torch
 
 from .checkpoints import file_sha256
 
 
 MILESTONES = (0, 1, 5, 10, 25, 50)
 RADII = (1e-5, 1e-4, 1e-3)  # raw Euclidean parameter norm; fixed before evaluation
+ADDITIONAL_RADII = (0.01, 0.03, 0.1, 0.3)
+MAX_DEVELOPMENT_DEGRADATION = 0.05
 
 
 def minibatch_tape(length=3000, *, steps=50, batch_size=64, seed=42000001):
@@ -76,3 +80,94 @@ def select_radius(development_losses, radii=RADII):
     if set(development_losses) != set(radii) or any(not np.isfinite(v) for v in development_losses.values()):
         raise ValueError("All prespecified radii need finite development results")
     return min(radii, key=lambda radius: (development_losses[radius], radius))
+
+
+def load_reference_trajectory(root: Path):
+    """Verify and read the completed original-radius fixed-replay run."""
+    root = Path(root)
+    manifest = json.loads((root / "manifest.json").read_text())
+    arms = ("adam",) + tuple(f"sam_{r:g}" for r in RADII)
+    if manifest.get("status") != "PASS" or manifest.get("radii") != list(RADII) or \
+            manifest.get("tape_sha256") is None:
+        raise ValueError("Reference trajectory is not a completed original-radius run")
+    tape_path = root / "minibatch_tape.npy"
+    tape = np.load(tape_path, allow_pickle=False)
+    if tape.shape != (50, 64) or tape.dtype != np.dtype("<i4") or \
+            file_sha256(tape_path) != manifest["tape_file_sha256"] or \
+            hashlib.sha256(tape.tobytes()).hexdigest() != manifest["tape_sha256"] or \
+            any(len(set(row.tolist())) != 64 for row in tape):
+        raise ValueError("Reference minibatch tape differs")
+    with (root / "updates.csv").open(newline="") as stream:
+        updates = list(csv.DictReader(stream))
+    with (root / "milestones.csv").open(newline="") as stream:
+        milestones = list(csv.DictReader(stream))
+    if len(updates) != 200 or len(milestones) != 24:
+        raise ValueError("Reference trajectory row count differs")
+    for arm in arms:
+        rows = [x for x in updates if x["arm"] == arm]
+        points = [x for x in milestones if x["arm"] == arm]
+        if [int(x["step"]) for x in rows] != list(range(1, 51)) or \
+                [int(x["step"]) for x in points] != list(MILESTONES) or \
+                any(int(x["optimizer_steps"]) != int(x["step"]) for x in rows):
+            raise ValueError(f"Reference arm incomplete: {arm}")
+        for step in MILESTONES:
+            if not (root / f"snapshot-{arm}-{step:02d}.pt").is_file():
+                raise ValueError(f"Reference snapshot missing: {arm} {step}")
+    return manifest, tape, updates, milestones
+
+
+def load_predictor_snapshot(root: Path, arm: str, step: int):
+    data = torch.load(Path(root) / f"snapshot-{arm}-{step:02d}.pt",
+                      map_location="cpu", weights_only=False)
+    if data["arm"] != arm or data["step"] != step:
+        raise ValueError("Snapshot identity differs")
+    return data
+
+
+def predictor_vector(saved):
+    values = list(saved["predictor"].values())
+    if not values or any(not torch.is_tensor(v) or not v.is_floating_point() for v in values):
+        raise ValueError("Unexpected predictor state")
+    return torch.cat([v.detach().reshape(-1).to(torch.float64) for v in values])
+
+
+def first_adam_gradient_from_state(saved):
+    """Recover the first optimizer gradient from a fresh Adam first moment."""
+    group = saved["optimizer"]["param_groups"]
+    if len(group) != 1 or group[0]["weight_decay"] != 0 or group[0]["amsgrad"]:
+        raise ValueError("Expected the original fresh Adam parameter group")
+    beta1, beta2 = group[0]["betas"]
+    ids = group[0]["params"]
+    states = saved["optimizer"]["state"]
+    shapes = [value.shape for value in saved["predictor"].values()]
+    if len(ids) != len(shapes) or set(states) != set(ids):
+        raise ValueError("Optimizer/predictor parameter identity differs")
+    pieces = []
+    for key, shape in zip(ids, shapes):
+        state = states[key]
+        if int(state["step"]) != 1 or state["exp_avg"].shape != shape:
+            raise ValueError("Expected a one-step Adam moment with matching shape")
+        g = state["exp_avg"].detach().to(torch.float64) / (1 - beta1)
+        v = state["exp_avg_sq"].detach().to(torch.float64) / (1 - beta2)
+        if not torch.allclose(v, g.square(), rtol=3e-5, atol=1e-15):
+            raise ValueError("First Adam moment does not reconstruct the second moment")
+        pieces.append(g.reshape(-1))
+    return torch.cat(pieces)
+
+
+def vector_cosine(a, b):
+    denominator = a.norm() * b.norm()
+    return max(-1., min(1., float(torch.dot(a, b) / denominator))) if denominator else None
+
+
+def development_stop_reason(shifted_h1, nominal_h1, adam_shifted_h1, adam_nominal_h1,
+                            *, threshold=MAX_DEVELOPMENT_DEGRADATION):
+    """Stop considering larger radii after development loss degradation."""
+    values = (shifted_h1, nominal_h1, adam_shifted_h1, adam_nominal_h1)
+    if not all(np.isfinite(x) and x > 0 for x in values):
+        return "nonfinite_or_nonpositive_development_loss"
+    if shifted_h1 > adam_shifted_h1 * (1 + threshold):
+        return "shifted_development_h1_degraded"
+    if nominal_h1 > adam_nominal_h1 * (1 + threshold):
+        return "nominal_development_h1_degraded"
+    return None
