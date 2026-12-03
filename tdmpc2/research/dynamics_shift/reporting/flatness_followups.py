@@ -121,10 +121,11 @@ def e2_report(root: Path, rows: list[dict]) -> dict[str, str]:
     frame=_frame(rows)
     coverage=[]
     for item in plan["matches"]:
-        if item["status"]=="MATCHED":
+        if "directions" in item:
             for direction,info in item["directions"].items():
                 coverage.append(dict(model=item["model"],condition=item["condition"],
-                    status=item["status"],direction=direction,epsilon=item["epsilon"],
+                    status=item["status"],reason=item.get("reason",""),
+                    direction=direction,epsilon=item["epsilon"],
                     radius=info["radius"],calibration_delta_mse=info["achieved"],
                     calibration_error=info["error"],validation_delta_mse=info["validation_mean"],
                     validation_error=info["validation_error"],

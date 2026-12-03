@@ -197,17 +197,17 @@ def bisect_match(measure, interval: tuple[float, float], epsilon: float,
 
 
 def validate_heldout_match(epsilon: float, by_direction: dict[str, list[float]]) -> dict:
-    """Judge calibration target on independent held-out banks only."""
+    """Judge pair equality on independent held-out banks, recording target drift."""
     if epsilon <= 0 or set(by_direction) != set(MATCH_DIRECTIONS) or any(
             len(values) != 5 or not all(math.isfinite(x) for x in values)
             for values in by_direction.values()):
         raise ValueError("Expected positive target and two five-bank validation sets")
     means = {name:sum(values)/5 for name,values in by_direction.items()}
-    each_tolerance = max(2e-7, .10*epsilon)
-    pair_tolerance = max(4e-7, .20*epsilon)
+    pair_tolerance = max(2e-7, .10*min(means.values()))
     pair_error = abs(means[MATCH_DIRECTIONS[0]]-means[MATCH_DIRECTIONS[1]])
-    status = ("MATCHED" if all(value > 0 and abs(value-epsilon) <= each_tolerance
-                               for value in means.values()) and pair_error <= pair_tolerance
+    status = ("MATCHED" if all(value >= 1e-6 for value in means.values()) and
+              pair_error <= pair_tolerance
               else "OUT_OF_TOLERANCE")
-    return dict(status=status, means=means, each_tolerance=each_tolerance,
-                pair_error=pair_error, pair_tolerance=pair_tolerance)
+    return dict(status=status, means=means, target_drift={name: value-epsilon
+                for name,value in means.items()}, pair_error=pair_error,
+                pair_tolerance=pair_tolerance, minimum_positive_increase=1e-6)

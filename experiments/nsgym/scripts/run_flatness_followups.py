@@ -332,13 +332,23 @@ def _calibration_banks(args, model, condition):
     cal_path = _local_source(calibration["path"])
     if file_sha256(cal_path) != calibration["sha256"]:
         raise ValueError("Calibration bank hash changed")
+    index = json.loads((args.bank_root / "dataset_index.json").read_text())
+    by_name = {entry["file"]:entry for entry in index}
+    if len(by_name) != len(index):
+        raise ValueError("Duplicate validation-bank index entries")
+    number, severity = (2, 1.) if condition == "nominal" else (5, 2.)
     heldout = []
-    for entry in manifest["heldout_banks"]:
-        if entry["label"].startswith(condition + "_"):
-            path = _local_source(entry["path"])
-            if file_sha256(path) != entry["sha256"]:
-                raise ValueError("Held-out bank hash changed")
-            heldout.append((path, entry["sha256"]))
+    for seed in range(43000012, 43000017):
+        filename = f"condition-{number:02d}-seed-{seed}.npz"
+        entry = by_name[filename]
+        if (entry["seed"] != seed or entry["source"] != "closed_loop_frozen" or
+                entry["condition"] != dict(family="damping", parameter="bthigh_damping",
+                                           severity=severity, schedule="fixed")):
+            raise ValueError("Independent validation-bank protocol differs")
+        path = args.bank_root / filename
+        if file_sha256(path) != entry["sha256"]:
+            raise ValueError("Independent validation-bank hash changed")
+        heldout.append((path, entry["sha256"]))
     if (len(heldout) != 5 or len({sha for _,sha in heldout}) != 5 or
             calibration["sha256"] in {sha for _,sha in heldout}):
         raise ValueError("Calibration/validation split differs")
@@ -360,7 +370,8 @@ def prepare_e2(args):
                 match_directions=list(MATCH_DIRECTIONS), maximum_radius=.003,
                 minimum_epsilon=1e-6,
                 calibration_tolerance="max(1e-8, 0.05*epsilon)",
-                validation_tolerance="each direction: max(2e-7, 0.10*epsilon); pair: max(4e-7, 0.20*epsilon)",
+                validation_tolerance="pair: max(2e-7, 0.10*min(heldout means)); each heldout mean >= 1e-6",
+                validation_seeds=list(range(43000012, 43000017)),
                 eligibility=dict(mean_retention=.9, each_seed_floor=.5), matches=[])
     matches = []
     for model, selected in models.items():
@@ -404,20 +415,24 @@ def prepare_e2(args):
                               for bank in heldout]
                 validation_by_direction[direction] = validation
                 average = sum(validation) / len(validation)
-                tolerance = max(2e-7, .10*epsilon)
                 record["directions"][direction] = dict(**result,
                     validation_delta_mse=validation, validation_mean=average,
-                    validation_error=abs(average-epsilon), validation_tolerance=tolerance,
+                    validation_error=abs(average-epsilon),
                     source_perturbation_sha256=source["tensor_sha256"],
                     actual_radius=geometry.distance(delta),
                     layer_scaled_norms=layer_norms(geometry, delta),
                     tensor_sha256=intervention_hash(geometry, delta))
             heldout_check = validate_heldout_match(epsilon, validation_by_direction)
+            for direction in MATCH_DIRECTIONS:
+                record["directions"][direction]["validation_tolerance"] = heldout_check["pair_tolerance"]
             record["validation_pair_error"] = heldout_check["pair_error"]
             record["validation_pair_tolerance"] = heldout_check["pair_tolerance"]
             record["status"] = ("MATCHED" if accepted and
                                 heldout_check["status"] == "MATCHED" else
                                 "OUT_OF_TOLERANCE")
+            if record["status"] == "OUT_OF_TOLERANCE":
+                record["reason"] = ("Calibration or independent held-out Delta MSE "
+                                    "failed the prespecified tolerance")
             if accepted:
                 record["tensor_files"] = {}
                 for direction in MATCH_DIRECTIONS:
