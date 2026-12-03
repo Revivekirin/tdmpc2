@@ -43,6 +43,16 @@ python experiments/nsgym/scripts/run_fixed_replay_trajectory.py \
 
 Use a new output directory for another run. A completed `manifest.json` must say `"status": "PASS"` and contain the selected radius, wall seconds and GPU peak allocated bytes. `updates.csv` must have 200 rows, `milestones.csv` 24 rows, and every arm's final optimizer step must be 50. If the command fails, the manifest remains `RUNNING` and must not be interpreted as results.
 
+If a run completed both CSV files and all 24 snapshots but an older script failed while rendering figures, transfer the corrected script and recover the **same** output without recomputing updates:
+
+```bash
+python experiments/nsgym/scripts/run_fixed_replay_trajectory.py \
+  --render-existing \
+  --output results/nsgym/p1-fixed-replay-50-seed42000001-v1
+```
+
+This mode verifies 200 ordered updates, 24 milestone records, optimizer step counts, snapshots and the saved tape file hash before plotting. It writes four figure SHA-256 values to the manifest and marks `PASS` only after plotting finishes.
+
 ## Interpretation and next step
 
 The current CPU fixture confirms local optimizer mathematics, not a benefit of any SAM radius on HalfCheetah. After server execution, inspect the four H1/H3 curves together with update directions, curvature and Taylor residuals. A radius may lower fixed-bank prediction loss without improving closed-loop return. Subsequent online Adam-TTA versus SAM-TTA should use the selected radius as a preregistered candidate, matched replay/schedule and seeds, and a separate held-out control evaluation. This task does not run that experiment.

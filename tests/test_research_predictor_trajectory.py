@@ -142,3 +142,35 @@ def test_local_historical_stream_identity():
     (o,a,n),hashes=load_fixed_stream(run,expected_checkpoint_sha256=sha)
     assert o.shape==(3000,17) and a.shape==(3000,6) and n.shape==(3000,17)
     assert len(set(hashes))==3
+
+
+def test_single_panel_plot_and_interrupted_run_recovery(tmp_path):
+    import importlib.util
+    script = Path(__file__).resolve().parents[1] / "experiments/nsgym/scripts/run_fixed_replay_trajectory.py"
+    spec = importlib.util.spec_from_file_location("fixed_replay_cli", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    tape = tmp_path / "minibatch_tape.npy"
+    np.save(tape, np.zeros((50,64), dtype=np.int32))
+    from research.dynamics_shift.checkpoints import file_sha256
+    manifest = dict(status="PASS", selected_radius=RADII[0], tape_sha256="recorded",
+                    tape_file_sha256=file_sha256(tape))
+    (tmp_path/"manifest.json").write_text(json.dumps(manifest))
+    arms=("adam",)+tuple(f"sam_{r:g}" for r in RADII)
+    updates=[dict(arm=arm,step=step,optimizer_steps=step,training_batch_loss=1./step,
+                  raw_gradient_norm=1.,sam_second_gradient_norm="" if arm=="adam" else 1.,
+                  displacement_norm=.1,update_cosine=.5)
+             for arm in arms for step in range(1,51)]
+    milestones=[dict(arm=arm,step=step,nominal_h1=1.,shifted_h1=2.,nominal_h3=3.,
+                     shifted_h3=4.,directional_curvature="" if step==0 else .1,
+                     eigenspace_alignment="" if step==0 else .2)
+                for arm in arms for step in (0,1,5,10,25,50)]
+    module.rows_csv(tmp_path/"updates.csv",updates)
+    module.rows_csv(tmp_path/"milestones.csv",milestones)
+    for arm in arms:
+        for step in (0,1,5,10,25,50):
+            (tmp_path/f"snapshot-{arm}-{step:02d}.pt").touch()
+    module.render_existing(tmp_path)
+    result=json.loads((tmp_path/"manifest.json").read_text())
+    assert result["status"]=="PASS" and len(result["figure_sha256"])==4
+    assert all((tmp_path/name).is_file() for name in result["figure_sha256"])

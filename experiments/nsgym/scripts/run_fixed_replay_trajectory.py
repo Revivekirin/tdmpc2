@@ -18,16 +18,95 @@ def rows_csv(path, rows):
         writer.writeheader(); writer.writerows(rows)
 
 
+def render_figures(output, trajectories, milestones):
+    """Render completed numeric records; works for a fresh or interrupted run."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from research.dynamics_shift.fixed_replay_trajectory import RADII
+
+    for filename, kind, fields, title in (
+        ("updates.png", trajectories,
+         ("raw_gradient_norm", "sam_second_gradient_norm", "displacement_norm", "update_cosine"),
+         "Parameter geometry"),
+        ("training_loss.png", trajectories, ("training_batch_loss",), "Fixed replay training loss"),
+        ("losses.png", milestones,
+         ("nominal_h1", "shifted_h1", "nominal_h3", "shifted_h3"), "Held-out latent MSE"),
+        ("curvature.png", milestones,
+         ("directional_curvature", "eigenspace_alignment"), "Development geometry"),
+    ):
+        fig, axes = plt.subplots(len(fields), 1, figsize=(8, 3 * len(fields)), sharex=True)
+        if len(fields) == 1:
+            axes = [axes]
+        for ax, field in zip(axes, fields):
+            for arm in ("adam",) + tuple(f"sam_{r:g}" for r in RADII):
+                items = [row for row in kind if row["arm"] == arm and row.get(field) not in (None, "")]
+                ax.plot([int(row["step"]) for row in items],
+                        [float(row[field]) for row in items], marker="o", label=arm)
+            ax.set_ylabel(field)
+            ax.grid(alpha=.2)
+            ax.legend()
+        axes[-1].set_xlabel("Fixed-replay update")
+        fig.suptitle(title)
+        fig.tight_layout()
+        fig.savefig(output / filename, dpi=160)
+        plt.close(fig)
+
+
+def render_existing(output):
+    """Repair figures from a fully recorded run without repeating updates."""
+    from research.dynamics_shift.checkpoints import file_sha256
+    from research.dynamics_shift.fixed_replay_trajectory import MILESTONES, RADII
+
+    manifest_path = output / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get("selected_radius") not in RADII or manifest.get("tape_sha256") is None:
+        raise ValueError("Run did not finish radius selection")
+    if file_sha256(output / "minibatch_tape.npy") != manifest["tape_file_sha256"]:
+        raise ValueError("Saved minibatch tape hash differs")
+    with (output / "updates.csv").open(newline="") as stream:
+        trajectories = list(csv.DictReader(stream))
+    with (output / "milestones.csv").open(newline="") as stream:
+        milestones = list(csv.DictReader(stream))
+    arms = ("adam",) + tuple(f"sam_{r:g}" for r in RADII)
+    if len(trajectories) != 200 or len(milestones) != 24:
+        raise ValueError("Incomplete 50-step run records")
+    for arm in arms:
+        updates = [row for row in trajectories if row["arm"] == arm]
+        checkpoints = [row for row in milestones if row["arm"] == arm]
+        if [int(row["step"]) for row in updates] != list(range(1, 51)) or \
+                [int(row["step"]) for row in checkpoints] != list(MILESTONES) or \
+                any(int(row["optimizer_steps"]) != int(row["step"]) for row in updates):
+            raise ValueError(f"Incomplete or reordered arm: {arm}")
+        for step in MILESTONES:
+            if not (output / f"snapshot-{arm}-{step:02d}.pt").is_file():
+                raise ValueError(f"Missing predictor/optimizer snapshot: {arm} {step}")
+    manifest["status"] = "RUNNING"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    render_figures(output, trajectories, milestones)
+    manifest["figure_sha256"] = {name: file_sha256(output / name) for name in
+                                 ("updates.png", "training_loss.png", "losses.png", "curvature.png")}
+    manifest["status"] = "PASS"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--nominal", type=Path, required=True)
-    p.add_argument("--fixed-run", type=Path, required=True)
-    p.add_argument("--physical-root", type=Path, required=True)
-    p.add_argument("--heldout-root", type=Path, required=True)
+    p.add_argument("--nominal", type=Path)
+    p.add_argument("--fixed-run", type=Path)
+    p.add_argument("--physical-root", type=Path)
+    p.add_argument("--heldout-root", type=Path)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--render-existing", action="store_true",
+                   help="finish plots from verified CSV and snapshots without rerunning updates")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--lanczos-iterations", type=int, default=12)
     args = p.parse_args(argv)
+    if args.render_existing:
+        render_existing(args.output)
+        return
+    if any(getattr(args, name) is None for name in ("nominal", "fixed_run", "physical_root", "heldout_root")):
+        p.error("Nominal checkpoint, fixed run, physical root and held-out root are required")
     if args.output.exists() or args.lanczos_iterations < 2:
         p.error("Output must be new and Lanczos iterations >= 2")
     import numpy as np
@@ -190,24 +269,10 @@ def main(argv=None):
                    shifted_h3=float(np.mean([h3(o,a) for _,label,_,o,a in eval_banks if label=="shifted"])))
     rows_csv(args.output/"updates.csv",trajectories)
     rows_csv(args.output/"milestones.csv",milestones)
-    source.update(status="PASS",selected_radius=selected,wall_seconds=time.perf_counter()-started,
+    source.update(wall_seconds=time.perf_counter()-started,
                   gpu_peak_bytes=torch.cuda.max_memory_allocated() if args.device=="cuda" else None)
     (args.output/"manifest.json").write_text(json.dumps(source,indent=2)+"\n")
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    for filename,kind,fields,ylabel in (("updates.png",trajectories,("raw_gradient_norm","sam_second_gradient_norm","displacement_norm","update_cosine"),"Parameter geometry"),
-                                        ("training_loss.png",trajectories,("training_batch_loss",),"Fixed replay training loss"),
-                                        ("losses.png",milestones,("nominal_h1","shifted_h1","nominal_h3","shifted_h3"),"Held-out latent MSE"),
-                                        ("curvature.png",milestones,("directional_curvature","eigenspace_alignment"),"Development geometry")):
-        fig,axes=plt.subplots(len(fields),1,figsize=(8,3*len(fields)),sharex=True)
-        for ax,field in zip(axes,fields):
-            for arm in ("adam",)+tuple(f"sam_{r:g}" for r in RADII):
-                items=[x for x in kind if x["arm"]==arm and x.get(field) is not None]
-                ax.plot([x["step"] for x in items],[x[field] for x in items],marker="o",label=arm)
-            ax.set_ylabel(field);ax.grid(alpha=.2);ax.legend()
-        axes[-1].set_xlabel("Fixed-replay update")
-        fig.suptitle(ylabel);fig.tight_layout();fig.savefig(args.output/filename,dpi=160);plt.close(fig)
+    render_existing(args.output)
 
 
 if __name__=="__main__": main()
