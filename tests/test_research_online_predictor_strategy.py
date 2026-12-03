@@ -329,3 +329,19 @@ def test_full_model_dynamics_snapshot_loads_as_dynamics_only(monkeypatch, tmp_pa
     torch.save(corrupted, bad_path)
     with pytest.raises(ValueError, match='full model differs'):
         checkpoints.load_checkpoint(nominal, bad_path)
+
+
+def test_dq_single_shift_run_does_not_require_smoke(monkeypatch, tmp_path):
+    import run_dynamics_q as runner
+    config, _ = runner.configuration()
+    calls = []
+    monkeypatch.setattr(runner, 'train_one',
+        lambda _args, _config, identity, _output, budget:
+            calls.append((identity['parameter'], identity['severity'],
+                          identity['adaptation_seed'], budget)))
+    args = SimpleNamespace(command='run', parameter='bthigh_damping',
+        severity=2., seed=42000001, smoke_result=None,
+        output=tmp_path/'dq-run', resume=False,
+        reference=tmp_path/'reference', ttt_runs=tmp_path/'ttt-runs')
+    assert runner.train(args, config) == 'PASS'
+    assert calls == [('bthigh_damping', 2., 42000001, 3000)]

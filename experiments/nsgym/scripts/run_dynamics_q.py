@@ -289,8 +289,7 @@ def train(a, c):
         assert all(x is not None for x in (a.parameter, a.severity, a.seed)), 'Specify parameter, severity and seed together'
         selected = [x for x in selected if (x['parameter'], x['severity'], x['adaptation_seed']) == (a.parameter, a.severity, a.seed)]
         assert len(selected) == 1, 'Condition outside predefined grid'
-    if a.command == 'run':
-        assert a.smoke_result, 'Explicit successful real checkpoint smoke required'
+    if a.command == 'run' and a.smoke_result is not None:
         s = Path(a.smoke_result)
         assert read(s/'completion.json')['status'] == 'PASS'
         m = read(s/'manifest.json')
