@@ -12,6 +12,7 @@ import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "experiments/nsgym/scripts"))
 
 
 def module(name, path):
@@ -24,6 +25,17 @@ def module(name, path):
 
 cross = module("research_cross_dynamics_direct", "tdmpc2/research/dynamics_shift/cross_dynamics.py")
 flat = module("research_flatness_direct", "tdmpc2/research/dynamics_shift/flatness.py")
+grid = module("research_cross_grid_direct", "experiments/nsgym/scripts/run_cross_dynamics_grid.py")
+
+
+def test_full_shards_partition_registered_checkpoints():
+    entries = [dict(id=index, training_parameter="bthigh_damping",
+                    adaptation_seed="42000001") for index in range(24)]
+    shards = [grid.select_entries(entries, "full", 24, index) for index in range(24)]
+    assert [len(group) for group in shards] == [1] * 24
+    assert {row["id"] for group in shards for row in group} == set(range(24))
+    with pytest.raises(ValueError):
+        grid.select_entries(entries, "pilot", 2, 0)
 
 
 def test_discounted_return_to_go_and_truncation():
@@ -101,6 +113,8 @@ def test_raw_geometry_gradient_and_quadratic_inner_maximum():
 
 def test_pilot_aggregator_keeps_matched_method_and_seed_cells(tmp_path):
     root = tmp_path / "evaluation"
+    root.mkdir()
+    (root / "manifest.json").write_text(json.dumps(dict(gate_A="PASS", gate_D="PASS")))
     results = tmp_path / "results"
     frozen = results / "physical-severity-750k-v1/frozen"
     frozen.mkdir(parents=True)

@@ -44,6 +44,10 @@ def main():
     output = args.output_root / "analysis" / args.phase
     if output.exists():
         parser.error("Analysis output exists")
+    root_manifest_path = args.output_root / "manifest.json"
+    root_manifest = json.loads(root_manifest_path.read_text())
+    if root_manifest["gate_A"] != "PASS" or root_manifest.get("gate_D") != "PASS":
+        raise ValueError("Input audit and complete pilot are required for analysis")
     indexed = {}
     for manifest_path in root.rglob("manifest.json"):
         manifest = json.loads(manifest_path.read_text())
@@ -154,6 +158,10 @@ def main():
         frozen_source=str(frozen_path), hierarchy=["training_shift", "adaptation_seed", "evaluation_seed"],
         nominal_duplicate="Both family x1.0 rows are descriptive, not independent shifts",
         interval="resample adaptation clusters then paired evaluation seeds" if args.phase == "full" else "NOT_RUN"), indent=2) + "\n")
+    if args.phase == "full":
+        root_manifest["gate_E"] = "PASS"
+        root_manifest["cross_return_analysis"] = "PASS"
+        root_manifest_path.write_text(json.dumps(root_manifest, indent=2) + "\n")
     print("PASS", output, flush=True)
 
 
