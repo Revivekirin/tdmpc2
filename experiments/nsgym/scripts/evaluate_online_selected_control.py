@@ -8,21 +8,8 @@ import time
 import run_dynamics_only_ttt as t
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument("--method", choices=("D-Adam", "D-SAM", "DQ-Adam", "DQ-SAM"), required=True)
-    parser.add_argument("--mode", choices=("shifted", "nominal"), required=True)
-    parser.add_argument("--evaluation-seed-count", type=int, default=5)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    if not 1 <= args.evaluation_seed_count <= 20:
-        parser.error("Evaluation seed count must be 1..20")
-    t.dependencies()
-    import torch
-
-    started = time.perf_counter()
+def load_verified_snapshot(args, torch):
+    """Load a final online snapshot with the historical protocol checks."""
     original_sha = t.digest(args.snapshot)
     payload = torch.load(args.snapshot, map_location="cpu", weights_only=False)
     identity, config = payload["identity"], payload["configuration"]
@@ -61,6 +48,25 @@ def main():
         if t.tree_hash(agent.model.state_dict()) != payload["model_hash"]:
             raise ValueError("Loaded dynamics-only model differs")
         hold = adapter.held_out(allow_in_episode=True)
+    return payload, identity, config, agent, adapter, hold, original_sha
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--method", choices=("D-Adam", "D-SAM", "DQ-Adam", "DQ-SAM"), required=True)
+    parser.add_argument("--mode", choices=("shifted", "nominal"), required=True)
+    parser.add_argument("--evaluation-seed-count", type=int, default=5)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if not 1 <= args.evaluation_seed_count <= 20:
+        parser.error("Evaluation seed count must be 1..20")
+    t.dependencies()
+    import torch
+
+    started = time.perf_counter()
+    payload, identity, config, agent, adapter, hold, original_sha = load_verified_snapshot(args, torch)
     model_before = t.tree_hash(agent.model.state_dict())
     adapter_before = t.tree_hash(adapter.state_dict())
     auxiliary_before = t.tree_hash(t.aux_state(agent))

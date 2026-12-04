@@ -33,6 +33,15 @@ class PredictorGeometry:
             max(float(p.detach().double().norm()), floor_per_element * math.sqrt(p.numel()))
             for _, p in entries), floor_per_element)
 
+    @classmethod
+    def raw_euclidean(cls, model):
+        """Fixed scales making distance(delta) exactly ||delta||_2."""
+        entries = list(model._dynamics.named_parameters())
+        if not entries:
+            raise ValueError("Predictor has no parameters")
+        scale = 1 / math.sqrt(len(entries))
+        return cls(tuple(name for name, _ in entries), tuple(scale for _ in entries))
+
     def parameters(self, model):
         entries = list(model._dynamics.named_parameters())
         if tuple(name for name, _ in entries) != self.names:
