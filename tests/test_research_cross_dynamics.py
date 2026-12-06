@@ -77,6 +77,34 @@ def test_raw_geometry_matches_flat_l2_and_restores():
     assert all(torch.equal(p, q) for p, q in zip(geometry.parameters(model), before))
 
 
+def test_float32_applied_perturbation_stays_inside_radius_and_restores():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._dynamics = torch.nn.Linear(1000, 1, bias=False)
+
+    model = Model()
+    geometry = flat.PredictorGeometry.raw_euclidean(model)
+    parameter = geometry.parameters(model)[0]
+    with torch.no_grad():
+        parameter.fill_(1000.)
+    before = parameter.detach().clone()
+    radius = .001
+    delta = (torch.full_like(parameter, radius / np.sqrt(parameter.numel())),)
+    assert geometry.distance(delta) <= radius + 1e-8
+    naive_distance = geometry.distance((before + delta[0] - before,))
+    assert naive_distance > radius + 1e-8
+    with flat.predictor_perturbation(model, geometry, delta, radius) as applied:
+        assert geometry.distance(applied) <= radius
+    assert torch.equal(parameter, before)
+    optimized, maximum = flat.maximize_loss(model, geometry,
+        lambda: parameter.square().mean(), radius, starts=1, steps=2)
+    assert np.isfinite(maximum)
+    with flat.predictor_perturbation(model, geometry, optimized, radius) as applied:
+        assert geometry.distance(applied) <= radius
+    assert torch.equal(parameter, before)
+
+
 def test_raw_geometry_gradient_and_quadratic_inner_maximum():
     class Model(torch.nn.Module):
         def __init__(self):

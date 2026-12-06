@@ -33,9 +33,11 @@ def measure(model, bank_path, bank_sha256, radii, *, seed=17, starts=2, steps=10
             seed=seed, starts=starts, steps=steps)
         delta_grad, best_gradient_square = maximize_loss(model, geometry,
             gradient_square, radius, seed=seed, starts=starts, steps=steps)
-        with predictor_perturbation(model, geometry, delta_loss, radius):
+        with predictor_perturbation(model, geometry, delta_loss, radius) as applied_loss:
+            loss_perturbation_norm = geometry.distance(applied_loss)
             measured_loss = float(loss().detach())
-        with predictor_perturbation(model, geometry, delta_grad, radius):
+        with predictor_perturbation(model, geometry, delta_grad, radius) as applied_gradient:
+            gradient_perturbation_norm = geometry.distance(applied_gradient)
             measured_gradient_square = float(gradient_square().detach())
         if abs(measured_loss - best_loss) > max(1e-6, 1e-4 * abs(best_loss)):
             raise ValueError("Loss-maximizing perturbation did not reproduce its score")
@@ -47,7 +49,7 @@ def measure(model, bank_path, bank_sha256, radii, *, seed=17, starts=2, steps=10
             base_loss=base, gradient_norm=grad_norm,
             finite_radius_loss_increase=max(0., best_loss - base),
             first_order_sharpness=max(grad_norm ** 2, best_gradient_square),
-            loss_perturbation_norm=geometry.distance(delta_loss),
-            gradient_perturbation_norm=geometry.distance(delta_grad),
+            loss_perturbation_norm=loss_perturbation_norm,
+            gradient_perturbation_norm=gradient_perturbation_norm,
             inner_maximum="estimated", starts=starts, ascent_steps=steps, perturbation_seed=seed))
     return rows

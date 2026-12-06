@@ -101,19 +101,32 @@ class PredictorGeometry:
 
 @contextmanager
 def predictor_perturbation(model, geometry: PredictorGeometry, delta, radius: float):
-    """Restore predictor values and requires_grad flags even after an exception."""
+    """Apply an in-radius perturbation and restore predictor state exactly."""
     params = geometry.parameters(model)
     geometry.verify(delta, radius)
     before = [p.detach().clone() for p in params]
     flags = [p.requires_grad for p in params]
     try:
+        for p, change in zip(params, delta):
+            if change.shape != p.shape or change.device != p.device or change.dtype != p.dtype:
+                raise ValueError("Perturbation tensor layout changed")
+        scale = 1.0
         with torch.no_grad():
-            for p, original, change in zip(params, before, delta):
-                if change.shape != p.shape or change.device != p.device or change.dtype != p.dtype:
-                    raise ValueError("Perturbation tensor layout changed")
-                p.copy_(original + change)
-        geometry.verify([p.detach() - original for p, original in zip(params, before)], radius)
-        yield
+            for _ in range(32):
+                for p, original, change in zip(params, before, delta):
+                    p.copy_(original + scale * change)
+                applied = tuple(p.detach() - original for p, original in zip(params, before))
+                actual = geometry.distance(applied)
+                if not math.isfinite(actual):
+                    raise ValueError("Nonfinite applied perturbation")
+                if actual <= radius + max(1e-8, radius * 1e-5):
+                    break
+                # Rounding at the parameter dtype can enlarge the applied step.
+                scale *= min(0.99, 0.99 * radius / actual)
+            else:
+                raise ValueError("Cannot apply perturbation within declared radius")
+        geometry.verify(applied, radius)
+        yield applied
     finally:
         with torch.no_grad():
             for p, original in zip(params, before):
@@ -146,7 +159,8 @@ def maximize_loss(model, geometry: PredictorGeometry, loss: Callable[[], torch.T
             direction = geometry.random_direction(model, seed + start)
             delta = [radius * d for d in direction]
             for iteration in range(steps + 1):
-                with predictor_perturbation(model, geometry, delta, radius):
+                with predictor_perturbation(model, geometry, delta, radius) as applied:
+                    actual_radius = geometry.distance(applied)
                     for p in params:
                         p.requires_grad_(True)
                     with torch.enable_grad():
@@ -161,7 +175,7 @@ def maximize_loss(model, geometry: PredictorGeometry, loss: Callable[[], torch.T
                 if trace is not None:
                     trace.append(dict(start=start, iteration=iteration,
                                       calibration_loss=score, best_calibration_loss=best_loss,
-                                      actual_radius=geometry.distance(delta)))
+                                      actual_radius=actual_radius))
                 if iteration == steps or radius == 0:
                     continue
                 scaled_gradient = [s * g.detach().double() for s, g in zip(geometry.scales, grads)]
