@@ -150,11 +150,13 @@ def maximize_loss(model, geometry: PredictorGeometry, loss: Callable[[], torch.T
     params = geometry.parameters(model)
     flags = [p.requires_grad for p in params]
     best_delta = tuple(torch.zeros_like(p) for p in params)
-    with torch.no_grad():
-        best_loss = float(loss())
-    if not math.isfinite(best_loss):
-        raise ValueError("Nonfinite calibration loss")
     try:
+        for p in params:
+            p.requires_grad_(True)
+        with torch.enable_grad():
+            best_loss = float(loss().detach())
+        if not math.isfinite(best_loss):
+            raise ValueError("Nonfinite calibration loss")
         for start in range(starts):
             direction = geometry.random_direction(model, seed + start)
             delta = [radius * d for d in direction]

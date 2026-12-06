@@ -20,10 +20,17 @@ def measure(model, bank_path, bank_sha256, radii, *, seed=17, starts=2, steps=10
     params = geometry.parameters(model)
 
     def gradient_square():
-        with torch.enable_grad():
-            value = loss()
-            grads = torch.autograd.grad(value, params, create_graph=True)
-            return sum(g.square().sum() for g in grads)
+        flags = [p.requires_grad for p in params]
+        try:
+            for p in params:
+                p.requires_grad_(True)
+            with torch.enable_grad():
+                value = loss()
+                grads = torch.autograd.grad(value, params, create_graph=True)
+                return sum(g.square().sum() for g in grads)
+        finally:
+            for p, flag in zip(params, flags):
+                p.requires_grad_(flag)
 
     rows = []
     for radius in radii:

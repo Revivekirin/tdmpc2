@@ -139,6 +139,35 @@ def test_raw_geometry_gradient_and_quadratic_inner_maximum():
     assert all(torch.equal(p, q) for p, q in zip(params, before))
 
 
+def test_gradient_norm_maximum_with_frozen_predictor_and_no_grad():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._dynamics = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+
+    model = Model()
+    parameter = model._dynamics.weight
+    with torch.no_grad():
+        parameter.fill_(2.)
+    parameter.requires_grad_(False)
+    geometry = flat.PredictorGeometry.raw_euclidean(model)
+    before = parameter.detach().clone()
+
+    def gradient_square():
+        with torch.enable_grad():
+            value = parameter.square().sum()
+            gradient = torch.autograd.grad(value, parameter, create_graph=True)[0]
+            return gradient.square().sum()
+
+    with torch.no_grad():
+        delta, maximum = flat.maximize_loss(model, geometry, gradient_square,
+                                            .01, starts=1, steps=2)
+    assert maximum >= 16.
+    assert geometry.distance(delta) <= .01 + 1e-8
+    assert torch.equal(parameter, before)
+    assert not parameter.requires_grad
+
+
 def test_pilot_aggregator_keeps_matched_method_and_seed_cells(tmp_path):
     root = tmp_path / "evaluation"
     root.mkdir()

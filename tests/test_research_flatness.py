@@ -17,6 +17,7 @@ from research.dynamics_shift.flatness import (  # noqa: E402
 from research.dynamics_shift.flatness_evaluation import (  # noqa: E402
     differentiable_bank_loss, evaluate_flatness, first_order_pair, score_bank,
 )
+from research.dynamics_shift.sharpness_evaluation import measure as measure_sharpness  # noqa: E402
 from research.dynamics_shift.checkpoints import load_checkpoint, model_hashes  # noqa: E402
 
 
@@ -46,6 +47,20 @@ def bank(tmp_path):
     np.savez(path, observations=np.array([[0.], [1.], [2.]], dtype=np.float32),
              actions=np.array([[0.], [0.5]], dtype=np.float32))
     return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_sharpness_gradient_maximum_with_frozen_predictor(tmp_path):
+    model = Tiny()
+    for parameter in model._dynamics.parameters():
+        parameter.requires_grad_(False)
+    before = model_hashes(model)
+    path, sha = bank(tmp_path)
+    rows = measure_sharpness(model, path, sha, [.001], starts=1, steps=2, batch_size=1)
+    assert len(rows) == 1
+    assert rows[0]["loss_perturbation_norm"] <= .001 + 1e-8
+    assert rows[0]["gradient_perturbation_norm"] <= .001 + 1e-8
+    assert model_hashes(model) == before
+    assert all(not p.requires_grad for p in model._dynamics.parameters())
 
 
 def test_zero_radius_restoration_and_nondynamics_invariance():
