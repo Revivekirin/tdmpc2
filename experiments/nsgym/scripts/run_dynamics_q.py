@@ -194,7 +194,9 @@ def train_one(a, c, identity, out, budget):
     agent, metadata = ttt.load_agent(argparse.Namespace(checkpoint=a.checkpoint, synthetic=False))
     assert metadata['config']['lr'] == c['q_lr'] == .0003
     assert metadata['config']['value_coef'] == c['value_coef'] == .1
-    assert metadata['config']['grad_clip_norm'] == c['q_grad_clip'] == 20
+    # The 750k source checkpoint used Q clip 20. New adaptation runs may use
+    # their own configured Q clip (10 in E2/E3/E4); the adapter applies it.
+    assert metadata['config']['grad_clip_norm'] == 20
     assert metadata['config']['tau'] == .01 and agent.discount == .995
     ttt.seeded(identity['adaptation_seed'])
     initial_model_hash = tree_hash(agent.model.state_dict())
