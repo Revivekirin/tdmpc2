@@ -5,9 +5,11 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tdmpc2"))
@@ -19,7 +21,18 @@ from research.dynamics_shift.evaluation_aggregation import (
 
 def write_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent,
+                                     prefix=".partial-", suffix=".json",
+                                     delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(json.dumps(value, indent=2, allow_nan=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    os.replace(temporary, path)
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
@@ -49,15 +62,29 @@ def main() -> int:
     parser.add_argument("--adaptation-seed", action="append", type=int)
     parser.add_argument("--snapshot-budget", action="append", type=int)
     parser.add_argument("--evaluation-seed", action="append", type=int)
+    parser.add_argument("--bank-seed", action="append", type=int,
+                        help="Restrict fixed-bank prediction or geometry jobs to these seeds.")
+    parser.add_argument("--bank-parameter", action="append",
+                        help="Restrict prediction or geometry bank to a physical parameter.")
+    parser.add_argument("--bank-severity", action="append", type=float,
+                        help="Restrict prediction or geometry bank to a physical ratio.")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--geometry-radii", type=float, action="append",
+                        help="Evaluation radius for dynamics geometry; repeat as needed.")
+    parser.add_argument("--geometry-directions", type=int, default=4)
+    parser.add_argument("--geometry-lanczos-iterations", type=int, default=3)
     args = parser.parse_args()
     metrics = args.metrics.split(",")
-    if not args.dry_run and (not set(metrics) <= {"control", "prediction"} or args.device != "cuda"):
-        parser.error("Execution currently supports control,prediction on CUDA only")
+    if not args.dry_run and (not set(metrics) <= {"control", "prediction", "geometry"} or args.device != "cuda"):
+        parser.error("Execution currently supports control,prediction,geometry on CUDA only")
     if not args.dry_run and not args.nominal_checkpoint:
         parser.error("Execution requires --nominal-checkpoint")
-    if "prediction" in metrics and not args.bank_dir:
-        parser.error("Prediction requires --bank-dir")
+    if set(metrics) & {"prediction", "geometry"} and not args.bank_dir:
+        parser.error("Prediction and geometry require --bank-dir")
+    if "geometry" in metrics and (args.geometry_directions < 1 or
+            args.geometry_lanczos_iterations < 1 or
+            any(radius < 0 for radius in (args.geometry_radii or [0.0001]))):
+        parser.error("Geometry search settings must be nonnegative with positive budgets")
     if args.nominal_checkpoint and not all(
             (args.nominal_checkpoint / name).is_file()
             for name in ("model.pt", "optimizers.pt", "metadata.json")):
@@ -86,7 +113,20 @@ def main() -> int:
         if len(set(args.evaluation_seed)) != len(args.evaluation_seed):
             parser.error("Evaluation seeds must be unique")
         protocol["evaluation"]["evaluation_seeds"] = args.evaluation_seed
+    if args.bank_seed is not None:
+        protocol["selection"]["bank_seeds"] = args.bank_seed
+    if args.bank_parameter is not None:
+        protocol["selection"]["bank_parameters"] = args.bank_parameter
+    if args.bank_severity is not None:
+        protocol["selection"]["bank_severities"] = args.bank_severity
+    if "geometry" in metrics:
+        protocol["geometry"] = dict(radii=args.geometry_radii or [0.0001],
+                                    directions=args.geometry_directions,
+                                    lanczos_iterations=args.geometry_lanczos_iterations,
+                                    parameter_scope="_dynamics", loss="fixed_bank_h1_latent_mse")
     plan = make_plan(inventory, protocol, metrics, bank_dir=args.bank_dir)
+    if plan["checkpoint_count"] == 0:
+        parser.error("No eligible checkpoints match the selected run, method, seed, budget, and environment")
     if args.resume:
         previous = json.loads((args.output_dir / "evaluation_plan.json").read_text())
         if [row["job_id"] for row in previous["jobs"]] != [row["job_id"] for row in plan["jobs"]]:
@@ -116,7 +156,7 @@ def main() -> int:
                        "estimated_control_transitions")}, indent=2))
     if args.dry_run:
         return 0
-    from research.dynamics_shift.checkpoint_control_runner import control_job, prediction_job
+    from research.dynamics_shift.checkpoint_control_runner import control_job, prediction_job, geometry_job
     from research.dynamics_shift.checkpoint_audit import sha256
     by_id = {row["checkpoint_id"]: row for row in inventory}
     statuses = {}
@@ -140,7 +180,7 @@ def main() -> int:
                                            reason="NOMINAL_PARENT_MISMATCH")
             write_json(args.output_dir / "execution_status.json", statuses)
             continue
-        if job["metric"] == "prediction" and (
+        if job["metric"] in ("prediction", "geometry") and (
                 job["bank_reference_checkpoint_sha256"] != nominal_sha):
             statuses[job["job_id"]] = dict(status="SKIPPED",
                                            reason="BANK_NOMINAL_REFERENCE_MISMATCH")
@@ -153,11 +193,18 @@ def main() -> int:
             write_json(args.output_dir / "execution_status.json", statuses)
             continue
         path = args.output_dir / "raw" / job["metric"] / (job["job_id"] + ".json")
+        result = None
         if path.exists():
-            result = json.loads(path.read_text())
-            if result.get("job_id") != job["job_id"] or result.get("checkpoint_id") != job["checkpoint_id"]:
+            try:
+                result = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                result = None
+            if result is not None and not isinstance(result, dict):
+                result = None
+            if result is not None and (result.get("job_id") != job["job_id"] or
+                                       result.get("checkpoint_id") != job["checkpoint_id"]):
                 raise ValueError("Resume record identity mismatch")
-        else:
+        if result is None:
             try:
                 if job["metric"] == "control":
                     result = control_job(
@@ -165,17 +212,22 @@ def main() -> int:
                         horizon=protocol["evaluation"]["episode_horizon"],
                         discount=float(protocol["evaluation"]["discount"]),
                         deterministic=bool(protocol["evaluation"]["deterministic"]))
-                else:
+                elif job["metric"] == "prediction":
                     settings = protocol.get("prediction", {})
                     result = prediction_job(job, args.nominal_checkpoint,
                                             horizons=settings.get("horizons", [1, 3]),
                                             start_stride=settings.get("start_stride", 100))
+                else:
+                    result = geometry_job(job, args.nominal_checkpoint, **dict(
+                        radii=protocol["geometry"]["radii"],
+                        directions=protocol["geometry"]["directions"],
+                        lanczos_iterations=protocol["geometry"]["lanczos_iterations"]))
                 write_json(path, result)
             except Exception as exc:
                 statuses[job["job_id"]] = dict(status="FAIL", error=repr(exc))
                 write_json(args.output_dir / "execution_status.json", statuses)
                 continue
-        if job["metric"] == "prediction":
+        if job["metric"] in ("prediction", "geometry"):
             statuses[job["job_id"]] = dict(status="PASS", path=str(path))
             write_json(args.output_dir / "execution_status.json", statuses)
             continue
@@ -222,6 +274,23 @@ def main() -> int:
     write_csv(args.output_dir / "tables/prediction_metrics.csv", prediction_rows)
     write_csv(args.output_dir / "tables/prediction_summary.csv",
               summarize_prediction(prediction_rows))
+    geometry_rows = []
+    for job in plan["jobs"]:
+        if job["metric"] != "geometry" or statuses.get(job["job_id"], {}).get("status") != "PASS":
+            continue
+        payload = json.loads((args.output_dir / "raw/geometry" / (job["job_id"] + ".json")).read_text())
+        source = by_id[job["checkpoint_id"]]
+        geometry_rows.extend(dict(job_id=job["job_id"], checkpoint_id=job["checkpoint_id"],
+                                  method=source["method"], environment_steps=source["environment_steps"],
+                                  adaptation_seed=source["adaptation_seed"],
+                                  bank_sha256=job["bank_sha256"], bank_seed=job["evaluation_seed"],
+                                  bank_condition=json.dumps(job["environment"], sort_keys=True),
+                                  **row) for row in payload["metrics"])
+    write_csv(args.output_dir / "tables/geometry_metrics.csv", geometry_rows)
+    counts = {state: sum(row["status"] == state for row in statuses.values())
+              for state in ("PASS", "FAIL", "SKIPPED", "UNVERIFIED")}
+    print(json.dumps(dict(execution_status=counts,
+                          status_file=str(args.output_dir / "execution_status.json")), indent=2))
     return 0 if all(row["status"] == "PASS" for row in statuses.values()) else 1
 
 

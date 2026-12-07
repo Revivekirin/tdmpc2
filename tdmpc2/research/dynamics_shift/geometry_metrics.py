@@ -72,12 +72,15 @@ def lanczos_extremes(loss: Callable[[], torch.Tensor],
     if len(alpha) > 1:
         side = torch.stack(beta[:len(alpha) - 1])
         tri += torch.diag(side, 1) + torch.diag(side, -1)
-    values = torch.linalg.eigvalsh(tri)
+    values, vectors = torch.linalg.eigh(tri)
     maximum = float(values[-1])
     minimum = float(values[0])
+    residual = float(beta[-1]) if len(beta) == len(alpha) else 0.0
     return dict(maximum_eigenvalue=maximum, minimum_eigenvalue=minimum,
                 maximum_positive_eigenvalue=max(0.0, maximum),
                 largest_magnitude_eigenvalue=minimum if abs(minimum) > abs(maximum) else maximum,
+                maximum_residual_estimate=residual * abs(float(vectors[-1, -1])),
+                minimum_residual_estimate=residual * abs(float(vectors[-1, 0])),
                 iterations=len(alpha))
 
 
@@ -134,7 +137,23 @@ def zeroth_order_sharpness(loss: Callable[[], torch.Tensor],
 
 
 def first_order_sharpness(loss: Callable[[], torch.Tensor],
-                          parameters: Iterable[torch.nn.Parameter], radius: float) -> float:
-    if not math.isfinite(radius) or radius < 0:
-        raise ValueError("Invalid radius")
-    return radius * float(gradient(loss, parameters).norm())
+                          parameters: Iterable[torch.nn.Parameter], radius: float,
+                          directions: int = 16, seed: int = 0) -> dict[str, float]:
+    """Estimate max ||grad L(theta + delta)||^2 inside an L2 ball.
+
+    The centre and sampled boundary directions are evaluated; this is a finite
+    search estimate, not the exact supremum.
+    """
+    params = _parameters(parameters)
+    if not math.isfinite(radius) or radius < 0 or directions < 1:
+        raise ValueError("Invalid radius or direction count")
+    baseline = float(gradient(loss, params).square().sum())
+    candidates = [baseline]
+    if radius:
+        for index in range(directions):
+            direction = random_direction(params, seed + index)
+            with temporary_perturbation(params, radius * direction):
+                candidates.append(float(gradient(loss, params).square().sum()))
+    return dict(radius=radius, max_gradient_norm_squared=max(candidates),
+                baseline_gradient_norm_squared=baseline,
+                searched_directions=directions if radius else 0)

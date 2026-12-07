@@ -125,3 +125,78 @@ def prediction_job(job: dict[str, Any], nominal_checkpoint: Path,
     return dict(job_id=job["job_id"], checkpoint_id=job["checkpoint_id"],
                 bank_sha256=bank["bank_sha256"], bank_seed=bank["seed"],
                 bank_condition=bank["condition"], metrics=metrics)
+
+
+def geometry_job(job: dict[str, Any], nominal_checkpoint: Path, *,
+                 radii: list[float], directions: int,
+                 lanczos_iterations: int) -> dict[str, Any]:
+    """Evaluate fixed-bank H1 dynamics geometry without optimizer updates."""
+    import time
+    import torch
+    from .checkpoint_load import resolved_model_state
+    from .evaluation_bank import load_trajectory
+    from .geometry_metrics import (flat, first_order_sharpness, gradient,
+                                   lanczos_extremes, zeroth_order_sharpness)
+
+    started = time.perf_counter()
+    bank = load_trajectory(Path(job["bank_dir"]), dict(
+        file=job["bank_file"], sha256=job["bank_sha256"],
+        seed=job["evaluation_seed"], condition=job["environment"]))
+    agent = load_agent(Path(job["checkpoint_path"]), nominal_checkpoint)
+    before = _state_digest(agent.model.state_dict())
+    parameters = list(agent.model._dynamics.parameters())
+    for parameter in parameters:
+        parameter.requires_grad_(True)
+    observations = torch.as_tensor(bank["observations"], dtype=torch.float32,
+                                   device=agent.device)
+    actions = torch.as_tensor(bank["actions"], dtype=torch.float32, device=agent.device)
+    starts = list(range(0, len(actions), max(1, len(actions) // 10)))[:10]
+    if not starts:
+        raise ValueError("Geometry bank has no transitions")
+    with torch.no_grad():
+        targets = [(agent.model.encode(observations[s:s + 1], None).detach(),
+                    agent.model.encode(observations[s + 1:s + 2], None).detach())
+                   for s in starts]
+
+    def loss():
+        return torch.stack([
+            (agent.model.next(start, actions[s:s + 1], None) - target).square().mean()
+            for s, (start, target) in zip(starts, targets)]).mean()
+
+    reference = resolved_model_state(torch.load(nominal_checkpoint / "model.pt",
+                                               map_location="cpu", weights_only=True))
+    nominal = flat(reference["_dynamics." + name].to(agent.device)
+                   for name, _ in agent.model._dynamics.named_parameters())
+    current = flat(parameter.detach() for parameter in parameters)
+    with torch.enable_grad():
+        base_loss = float(loss().detach())
+        gradient_norm = float(gradient(loss, parameters).norm())
+        eigen = lanczos_extremes(loss, parameters, iterations=lanczos_iterations,
+                                 seed=job["evaluation_seed"])
+        metrics = []
+        for radius in radii:
+            zero = zeroth_order_sharpness(loss, parameters, radius,
+                                          directions=directions, seed=job["evaluation_seed"])
+            first = first_order_sharpness(loss, parameters, radius,
+                                          directions=directions, seed=job["evaluation_seed"])
+            metrics.append(dict(radius=radius, base_prediction_loss=base_loss,
+                                gradient_l2=gradient_norm,
+                                parameter_l2=float(current.norm()),
+                                displacement_from_nominal_l2=float((current - nominal).norm()),
+                                zeroth_order_sharpness_estimate=zero["max_loss_increase"],
+                                first_order_sharpness_estimate=first["max_gradient_norm_squared"],
+                                baseline_gradient_norm_squared=first["baseline_gradient_norm_squared"],
+                                max_positive_hessian_eigenvalue=eigen["maximum_positive_eigenvalue"],
+                                minimum_hessian_eigenvalue=eigen["minimum_eigenvalue"],
+                                largest_magnitude_hessian_eigenvalue=eigen["largest_magnitude_eigenvalue"],
+                                max_eigen_residual_estimate=eigen["maximum_residual_estimate"],
+                                min_eigen_residual_estimate=eigen["minimum_residual_estimate"],
+                                lanczos_iterations=eigen["iterations"],
+                                search_directions=directions, bank_transitions=len(starts)))
+    if _state_digest(agent.model.state_dict()) != before:
+        raise AssertionError("Model changed during geometry evaluation")
+    return dict(job_id=job["job_id"], checkpoint_id=job["checkpoint_id"],
+                bank_sha256=bank["bank_sha256"], bank_seed=bank["seed"],
+                bank_condition=bank["condition"], parameter_scope="_dynamics",
+                loss="fixed_bank_h1_latent_mse", restoration_status="PASS",
+                duration_seconds=time.perf_counter() - started, metrics=metrics)

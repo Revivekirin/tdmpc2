@@ -23,8 +23,10 @@ class GeometryMetricsTests(unittest.TestCase):
         extremes = lanczos_extremes(loss, [point], iterations=2)
         self.assertAlmostEqual(extremes["maximum_positive_eigenvalue"], 3.0, places=5)
         self.assertAlmostEqual(extremes["largest_magnitude_eigenvalue"], -5.0, places=5)
-        self.assertAlmostEqual(first_order_sharpness(loss, [point], 0.1),
-                               0.1 * (61 ** 0.5), places=5)
+        sharpness = first_order_sharpness(loss, [point], 0.1, directions=8)
+        self.assertAlmostEqual(sharpness["baseline_gradient_norm_squared"], 61.0, places=5)
+        self.assertGreaterEqual(sharpness["max_gradient_norm_squared"], 61.0)
+        self.assertEqual(sharpness["searched_directions"], 8)
 
     def test_restoration_after_exception_and_random_sharpness(self):
         point = torch.nn.Parameter(torch.tensor([1.0, -2.0], dtype=torch.float64))

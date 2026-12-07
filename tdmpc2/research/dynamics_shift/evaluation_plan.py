@@ -56,7 +56,9 @@ def make_plan(inventory: list[dict[str, Any]], protocol: dict[str, Any],
     def selected(row: dict[str, Any]) -> bool:
         prefixes = selection.get("run_prefixes")
         if prefixes is not None and not any(
-                str(row.get("run_id", "")).startswith(prefix) for prefix in prefixes):
+                str(row.get("run_id", "")) == prefix.rstrip("/") or
+                str(row.get("run_id", "")).startswith(prefix.rstrip("/") + "/")
+                for prefix in prefixes):
             return False
         for key, field in (("methods", "method"), ("adaptation_seeds", "adaptation_seed"),
                            ("snapshot_budgets", "environment_steps"), ("environments", "environment")):
@@ -81,15 +83,24 @@ def make_plan(inventory: list[dict[str, Any]], protocol: dict[str, Any],
     protocol_hash = digest(protocol)
     banks = []
     bank_reference = None
-    if "prediction" in metrics:
+    if set(metrics) & {"prediction", "geometry"}:
         if bank_dir is None:
-            raise ValueError("Prediction planning requires a fixed bank directory")
+            raise ValueError("Prediction or geometry planning requires a fixed bank directory")
         from .evaluation_bank import bank_index, bank_provenance
         banks = bank_index(bank_dir)
+        bank_seeds = selection.get("bank_seeds")
+        bank_parameters = selection.get("bank_parameters")
+        bank_severities = selection.get("bank_severities")
+        banks = [bank for bank in banks
+                 if (bank_seeds is None or bank["seed"] in bank_seeds) and
+                 (bank_parameters is None or bank["condition"].get("parameter") in bank_parameters) and
+                 (bank_severities is None or bank["condition"].get("severity") in bank_severities)]
+        if not banks:
+            raise ValueError("No bank trajectories match selected bank seeds or conditions")
         bank_reference = bank_provenance(bank_dir)["expected_checkpoint_sha256"]
     for row in eligible:
         for metric in metrics:
-            if metric == "prediction":
+            if metric in ("prediction", "geometry"):
                 for bank in banks:
                     identity = dict(checkpoint_id=row["checkpoint_id"],
                                     checkpoint_path=row["resolved_path"],

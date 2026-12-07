@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -17,11 +18,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--inventory", type=Path,
+                        help="Relocated audit inventory; its SHA-256 must match audit_reference.json")
     args = parser.parse_args()
     if args.output_dir.exists():
         parser.error(f"Output already exists: {args.output_dir}")
     reference = json.loads((args.input_dir / "audit_reference.json").read_text())
-    rows = load_inventory(Path(reference["inventory"]))
+    inventory_path = args.inventory or Path(reference["inventory"])
+    if hashlib.sha256(inventory_path.read_bytes()).hexdigest() != reference["inventory_sha256"]:
+        parser.error("Inventory SHA-256 differs from the evaluation audit reference")
+    rows = load_inventory(inventory_path)
     render_coverage(rows, args.output_dir)
     control = args.input_dir / "tables/control_summary.csv"
     if control.is_file() and control.stat().st_size:

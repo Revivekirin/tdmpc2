@@ -1,5 +1,21 @@
 # Historical checkpoint audit and evaluation planning
 
+## Checkpoint availability
+
+The inventory and coverage tables describe checkpoints that actually exist.
+The following adaptation variants have not been trained yet and therefore have
+no checkpoints to audit or evaluate:
+
+- Multi-step dynamics-only adaptation.
+- Multi-step dynamics-only adaptation with SAM.
+- Multi-step dynamics-and-Q adaptation with SAM.
+
+Do not count these planned variants as missing checkpoints, failed runs, or zero
+performance. Existing multi-step dynamics-and-Q objective-matrix checkpoints
+are separate experiments; they do not establish availability of the three
+variants above. `MISSING_SNAPSHOT` applies only when an existing run manifest
+declares a snapshot budget but the corresponding file is absent.
+
 The static audit is read-only and runs without PyTorch, CUDA, or MuJoCo. Run from
 the repository root:
 
@@ -51,8 +67,11 @@ validated locally, but prediction execution has not run on CUDA here.
 Latent MSE across checkpoints with different encoders, including Full Joint,
 cannot be interpreted as a directly comparable quantity without a matched
 representation protocol.
-Physical, checkpoint geometry, perturbation, value, and planning execution
-backends are not yet implemented. The plot command renders observed checkpoint
+Physical historical-summary reuse and checkpoint geometry evaluation are
+available through separate commands below. Parameter perturbation, value,
+planning, and module swapping execution backends remain NOT_RUN. Geometry
+requires a CUDA checkpoint smoke test before interpreting its results. The
+plot command renders observed checkpoint
 coverage and, when control or prediction summaries exist, their measured points:
 
     python scripts/plot_nsgym_evaluation.py --input-dir /tmp/nsgym-evaluation-plan --output-dir /tmp/nsgym-coverage-figures
@@ -61,3 +80,58 @@ No return, prediction, or robustness figure is generated without measured
 evaluation records of the corresponding type. The same commands work on Linux
 with absolute server paths
 for --results-root and output directories.
+
+## Integration review after a server evaluation
+
+Keep the source audit unchanged while copying it into a permanent analysis run.
+This command checks the audit schema and files, copies all artifacts, and
+verifies every copied file SHA-256:
+
+    python scripts/review_nsgym_audit.py --audit-dir /tmp/nsgym-audit-next --output-dir results/nsgym/analysis/audit-review-v1
+
+It writes `inventory/`, `relocation_manifest.json`, and `audit_review/` with
+reason frequencies, metadata coverage, and conservative independent eligibility
+fields. In particular, a static PASS is not presented as a model load PASS.
+The review never overwrites the original inventory.
+
+Verify an existing control/prediction run against the relocated inventory. The
+review rehashes source checkpoints and bank files, checks protocol and raw job
+identity, and reports actual returns, discounted returns, physical readback,
+H1/H3 errors, seeds, sample counts, and any missing records:
+
+    python scripts/review_nsgym_evaluation.py --evaluation-dir results/nsgym/analysis/nsgym-eval-dq-torso-1p5-seed1 --inventory results/nsgym/analysis/audit-review-v1/inventory/checkpoint_inventory.json --output-dir results/nsgym/analysis/evaluation-review-v1
+
+After relocation, the original `audit_reference.json` may still contain the
+old `/tmp` path. The `--inventory` option verifies the supplied file hash
+against that original reference without editing historical provenance:
+
+    python scripts/plot_nsgym_evaluation.py --input-dir results/nsgym/analysis/nsgym-eval-dq-torso-1p5-seed1 --inventory results/nsgym/analysis/audit-review-v1/inventory/checkpoint_inventory.json --output-dir results/nsgym/analysis/pilot-figures-v1
+
+Existing physical-severity tables can be reconciled separately. The output
+explicitly labels those source tables as distinct cohorts, not paired
+trajectories:
+
+    python scripts/analyze_nsgym_physical.py --reference-root results/nsgym/physical-reference-750k --output-dir results/nsgym/analysis/physical-profile-v1
+
+For a one-bank, one-checkpoint geometry smoke, first use `--dry-run`, then a
+fresh output path without `--dry-run`. The source checkout containing this
+geometry backend must be synchronized to the server first:
+
+    python scripts/evaluate_nsgym_checkpoints.py --inventory results/nsgym/analysis/audit-review-v1/inventory/checkpoint_inventory.json --config experiments/nsgym/configs/checkpoint_evaluation.example.json --output-dir results/nsgym/analysis/geometry-smoke-plan-v1 --dry-run --metrics geometry --bank-dir results/nsgym/physical-reference-750k/bank --bank-seed 41000001 --run-prefix dynamics-q-adam/runs/fixed-decision/torso_mass-k1.5-dynamics-q-seed42000001 --geometry-radii 0.0001 --geometry-directions 2 --geometry-lanczos-iterations 2
+
+Geometry uses H1 latent MSE on a fixed bank and temporarily enables gradients
+only for `_dynamics`. Its first-order sharpness output is the largest sampled
+gradient-norm squared, including the unperturbed centre. Both sharpness values
+are finite-search estimates. Model state is compared before and after the job.
+
+The historical `physical-reference-750k/nonstationary-fixed` directory also
+contains a completed 240-trajectory fixed-shift bank with observations and
+actions. A shifted `torso_mass=1.5` smoke plan can select one bank seed without
+evaluating every physical condition:
+
+    python scripts/evaluate_nsgym_checkpoints.py --inventory results/nsgym/analysis/audit-review-v1/inventory/checkpoint_inventory.json --config experiments/nsgym/configs/checkpoint_evaluation.example.json --output-dir results/nsgym/analysis/shifted-geometry-plan-v1 --dry-run --metrics prediction,geometry --bank-dir results/nsgym/physical-reference-750k/nonstationary-fixed --bank-parameter torso_mass --bank-severity 1.5 --bank-seed 43000001 --run-prefix dynamics-q-adam/runs/fixed-decision/torso_mass-k1.5-dynamics-q-seed42000001 --geometry-radii 0.0001 --geometry-directions 2 --geometry-lanczos-iterations 2
+
+This dry-run selects one checkpoint and two bank jobs. The historical bank is
+generated by a frozen policy, so prediction errors measure that state-action
+distribution. A separate nominal-bank run is needed to report nominal and
+shifted prediction side by side.
