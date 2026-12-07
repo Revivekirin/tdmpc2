@@ -36,9 +36,9 @@ def configuration(path=DEFAULT):
     reference = ttt.configuration(argparse.Namespace(config=ttt.DEFAULT, command='run'))
     c.update(onset=reference['onset'], conditions=reference['conditions'], adaptation_seeds=reference['adaptation_seeds'],
              evaluation_seeds=reference['evaluation_seeds'])
-    assert c['method'] == 'dynamics_q_118' and c['transitions'] == 3000 and c['horizon'] == 1000
+    assert c['method'] == 'dynamics_q_118' and type(c['transitions']) is int and c['transitions'] > 0 and c['horizon'] == 1000
     assert (c['batch_size'], c['warmup'], c['update_every']) == (64, 64, 25)
-    assert c['capacity'] >= 3000 and c['collection_eval_mode'] is True
+    assert c['capacity'] >= max(c['batch_size'], c['warmup']) and c['collection_eval_mode'] is True
     assert c['adaptation_seeds'] == [42000001, 42000002, 42000003]
     assert c['evaluation_seeds'] == list(range(43000001, 43000021))
     assert len(c['conditions']) == 12
@@ -167,6 +167,8 @@ def train_one(a, c, identity, out, budget):
     from common.stage3a import equal_state
     from training_support import tree_hash
     from research.dynamics_shift.runner import AdaptationRunner
+    from research.dynamics_shift.training_protocol import TrainingProtocol, model_snapshot, normalize_update_record
+    protocol = TrainingProtocol.load(Path(a.training_protocol)) if a.training_protocol else None
     started = time.perf_counter()
     agent, metadata = ttt.load_agent(argparse.Namespace(checkpoint=a.checkpoint, synthetic=False))
     assert metadata['config']['lr'] == c['q_lr'] == .0003
@@ -178,20 +180,31 @@ def train_one(a, c, identity, out, budget):
     auxiliary = deepcopy(ttt.aux_state(agent))
     adapter = DynamicsQAdapter(agent, c, identity,
         update_strategy=c.get('predictor_update_strategy', 'adam'), sam_radius=c.get('sam_radius', 0.))
+    if protocol:
+        adapter.diagnostic_interval = protocol.diagnostic_interval
     env = ttt.environment(c, identity_condition(identity), 'fixed')
     milestones = [step for step in c.get('snapshot_budgets', [budget]) if step <= budget]
     if budget not in milestones:
         milestones.append(budget)
+    if protocol:
+        milestones = sorted(set(milestones) | {step for step in protocol.environment_milestones
+                                               if step <= budget})
     assert milestones == sorted(set(milestones))
+    initial_sources = sources()
     write(out/'manifest.json', dict(identity=identity, configuration=c, checkpoint_sha256=ttt.SHA,
         checkpoint_metadata=metadata, initial_model_hash=initial_model_hash,
         initial_fixed_hash=tree_hash(adapter.initial_fixed), original_optimizer_hash=tree_hash(auxiliary),
-        optimizers=optimizer_record(adapter), source_hashes=sources(), source_revision=subprocess.check_output(
+        optimizers=optimizer_record(adapter), source_hashes=initial_sources, source_revision=subprocess.check_output(
             ['git', 'rev-parse', 'HEAD'], cwd=ttt.ROOT, text=True).strip(),
         source_dirty=subprocess.check_output(['git', 'status', '--porcelain'], cwd=ttt.ROOT, text=True),
-        nominal_parameter=env.nominal_value, requested_transitions=budget))
+        nominal_parameter=env.nominal_value, requested_transitions=budget,
+        training_protocol=protocol.settings if protocol else None,
+        training_protocol_sha256=digest(Path(a.training_protocol)) if protocol else None,
+        training_protocol_code_sha256=digest(ttt.ROOT/'tdmpc2/research/dynamics_shift/training_protocol.py')
+            if protocol else None))
     episodes = []
     episode_return = 0.
+    update_log = None
 
     def action(o, t, _ep):
         return agent.act(torch.as_tensor(o, dtype=torch.float32), t0=t == 0, eval_mode=True).numpy()
@@ -213,6 +226,27 @@ def train_one(a, c, identity, out, budget):
             save_online_snapshot(out, agent, adapter, c, identity, metadata,
                 initial_model_hash, tree_hash(auxiliary), env.readback(), env.nominal_value)
         with (out/'training.jsonl').open('x') as log:
+            update_log = (out/'optimizer_updates.jsonl').open('x') if protocol else None
+            if protocol:
+                def on_update(update):
+                    update['adaptation_seed'] = identity['adaptation_seed']
+                    update['physical_condition'] = identity_condition(identity)
+                    update['model_version'] = dict(dynamics=adapter.dynamics_steps, q=adapter.q_steps)
+                    update_log.write(json.dumps(normalize_update_record(update), allow_nan=False)+'\n')
+                    update_log.flush()
+                    if protocol.update_snapshot_due(adapter.dynamics_steps):
+                        path = out/'lightweight'/f'update-{adapter.dynamics_steps:07d}.pt'
+                        size = model_snapshot(path,
+                            model=agent.model, identity=identity,
+                            environment_step=adapter.transitions,
+                            dynamics_step=adapter.dynamics_steps, q_step=adapter.q_steps,
+                            parent_sha256=ttt.SHA, protocol=protocol)
+                        with (out/'lightweight'/'index.jsonl').open('a') as index:
+                            index.write(json.dumps(dict(path=str(path),
+                                environment_step=adapter.transitions,
+                                dynamics_optimizer_step=adapter.dynamics_steps,
+                                q_optimizer_step=adapter.q_steps,bytes=size))+'\n')
+                adapter.update_hook = on_update
             def record_step(event, metrics):
                 nonlocal episode_return
                 step, ep, t = event.index, event.episode, event.episode_step
@@ -225,10 +259,15 @@ def train_one(a, c, identity, out, budget):
                     terminated=bool(term), truncated=bool(trunc), discount=float(agent.discount),
                     dynamics_steps=adapter.dynamics_steps, q_steps=adapter.q_steps, target_steps=adapter.target_steps,
                     replay_size=len(adapter.replay), wall_seconds=time.perf_counter()-started,
-                    update_seconds=adapter.update_seconds, metrics=metrics)
+                    update_seconds=adapter.update_seconds, metrics=metrics,
+                    physical_condition=identity_condition(identity),
+                    model_version=dict(dynamics=adapter.dynamics_steps, q=adapter.q_steps),
+                    runtime_seconds=time.perf_counter()-started)
                 if metrics:
                     record['parameter_drift'] = adapter.parameter_audit()
                 log.write(json.dumps(record, allow_nan=False)+'\n')
+                if protocol:
+                    log.flush()
                 if (step+1) % 100 == 0:
                     log.flush()
                     print(f'{name(identity)}: {step+1}/{budget}; dynamics={adapter.dynamics_steps}, Q={adapter.q_steps}', flush=True)
@@ -248,6 +287,8 @@ def train_one(a, c, identity, out, budget):
         payload = torch.load(path, map_location=agent.device, weights_only=False)
         assert digest(Path(a.checkpoint)/'model.pt') == ttt.SHA
         assert digest(Path(a.checkpoint)/'optimizers.pt') == metadata['optimizer_sha256']
+        if protocol and sources() != initial_sources:
+            raise RuntimeError('Source files changed during training')
         table(out/'parameter_invariance.csv', invariance)
         table(out/'online_episodes.csv', episodes)
         write(out/'completion.json', dict(status='PASS', identity=identity, transitions=budget,
@@ -259,6 +300,8 @@ def train_one(a, c, identity, out, budget):
             wall_seconds=time.perf_counter()-started, update_seconds=adapter.update_seconds,
             heldout_evaluation='NOT_RUN'))
     finally:
+        if update_log:
+            update_log.close()
         env.close()
 
 
@@ -297,7 +340,7 @@ def train(a, c):
             passed.append(path.name)
             continue
         try:
-            train_one(a, c, i, path, 100 if a.command == 'smoke' else 3000)
+            train_one(a, c, i, path, 100 if a.command == 'smoke' else c['transitions'])
             passed.append(path.name)
         except Exception as exc:
             write(path/'failure.json', dict(error=repr(exc)))
@@ -359,11 +402,17 @@ def main():
     p.add_argument('--predictor-strategy', choices=['adam', 'sam_adam'])
     p.add_argument('--sam-radius', type=float)
     p.add_argument('--snapshot-budgets', nargs='+', type=int)
+    p.add_argument('--training-protocol', type=Path,
+                   help='Versioned common instrumentation and snapshot protocol for new runs')
     a = p.parse_args()
     c, _ = configuration(a.config)
     if a.predictor_strategy is not None: c['predictor_update_strategy'] = a.predictor_strategy
     if a.sam_radius is not None: c['sam_radius'] = a.sam_radius
     if a.snapshot_budgets is not None: c['snapshot_budgets'] = a.snapshot_budgets
+    if a.training_protocol and a.command == 'run':
+        from research.dynamics_shift.training_protocol import TrainingProtocol, require_clean_revision
+        TrainingProtocol.load(a.training_protocol)
+        require_clean_revision(ttt.ROOT)
     strategy, radius = c.get('predictor_update_strategy', 'adam'), c.get('sam_radius', 0.)
     if strategy not in ('adam', 'sam_adam') or not math.isfinite(radius) or radius < 0 or (strategy == 'adam' and radius != 0):
         p.error('Invalid predictor strategy or SAM radius')

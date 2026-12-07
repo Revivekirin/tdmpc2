@@ -15,6 +15,7 @@ from .objectives import (DEFAULT_OBJECTIVES, DynamicsObjectiveConfig,
 from .replay import AdaptationReplayBuffer
 from .schedule import UpdateSchedule, expected_updates
 from .predictor_update import predictor_step
+from .training_protocol import ForwardCounter
 
 
 class DynamicsCriticAdaptation:
@@ -69,6 +70,10 @@ class DynamicsCriticAdaptation:
             self.model, ('_dynamics.', '_Qs.', '_detach_Qs_params.', '_target_Qs_params.'))
         self.initial_fixed = self.audit.initial_fixed
         self.last_metrics = {}
+        self.update_hook = None
+        self.diagnostic_interval = None
+        self.fixed_probe_batch = None
+        self.fixed_probe_sequences = None
         self.last_sample_steps = []
         self.last_sequence_steps = []
         self.sequence_skips = 0
@@ -229,12 +234,19 @@ class DynamicsCriticAdaptation:
         assert self.dynamics_steps == self.q_steps == expected - 1 - self.sequence_skips, 'Repeated/unscheduled update'
         batch = self.replay.sample(self.rng, self.config['batch_size'])
         self.last_sample_steps = [r['global_step'] for r in batch]
+        instrumented = self.update_hook is not None
         sequences = None
         if self.needs_sequences:
             horizon = self.objective_config.rollout_horizon
             sequences = ([(row,) for row in batch] if horizon == 1 else
                          self.replay.sample_sequences(self.rng, self.config['batch_size'], horizon))
             self.last_sequence_steps = [[row['global_step'] for row in window] for window in sequences]
+        diagnostic_due = (self.update_hook is not None and self.diagnostic_interval and
+                          (self.dynamics_steps + 1) % self.diagnostic_interval == 0)
+        if diagnostic_due and self.fixed_probe_batch is None:
+            self.fixed_probe_batch = deepcopy(batch)
+            self.fixed_probe_sequences = deepcopy(sequences)
+        diagnostic_before = self._fixed_probe() if diagnostic_due else None
         assert max(self.last_sample_steps) <= self.transitions
         if self.device.type == 'cuda':
             torch.cuda.synchronize(self.device)
@@ -244,21 +256,67 @@ class DynamicsCriticAdaptation:
         # Dynamics remains eval-mode, as in predictor-only TTT. Online Q uses
         # original training dropout; target Q stays in eval-mode.
         self.model._Qs.train(True)
+        forward_counter = ForwardCounter(self.model).start() if instrumented else None
         try:
             dyn, q, logits, target, predictor_loss = self.losses(
                 batch, sequences, predictor_closure=True)
+            horizon_losses = None
+            q_position_losses = None
+            if instrumented:
+                with torch.no_grad():
+                    if self.multi_step:
+                        # Use the same sampled sequence windows as the objective.
+                        z, actions, targets, mask = self._sequence_tensors(sequences)
+                        predicted = z
+                        horizon_losses = []
+                        for position in range(actions.shape[0]):
+                            predicted = self.model.next(predicted, actions[position], None)
+                            error = (predicted - targets[position]).square().mean(-1)
+                            horizon_losses.append(float(error[mask[position]].mean()))
+                    else:
+                        horizon_losses = [float(dyn.detach())]
+                    positions = self.objective_config.rollout_horizon if self.imagined_critic else 1
+                    batch_size = len(batch) if not self.imagined_critic else len(sequences)
+                    q_position_losses = []
+                    for position in range(positions):
+                        low, high = position * batch_size, (position + 1) * batch_size
+                        q_position_losses.append(float(torch.stack([
+                            math.soft_ce(head[low:high], target[low:high], self.agent.cfg).mean()
+                            for head in logits]).mean()))
             trace = predictor_step(
                 self.dynamics_params, self.dynamics_optimizer, predictor_loss,
                 strategy=self.update_strategy, sam_radius=self.sam_radius,
                 consistency_coef=self.config['consistency_coef'],
-                clip_norm=self.config['dynamics_grad_clip'])
+                clip_norm=self.config['dynamics_grad_clip'],
+                synchronize_timing=instrumented)
             assert all(p.grad is None for p in self.q_params), 'Dynamics loss leaked into Q'
             dn = trace.preclip_norm
             self.dynamics_optimizer.zero_grad(set_to_none=True)
+            q_started = time.perf_counter() if instrumented else None
             (self.config['value_coef'] * q).backward()
             assert all(p.grad is None for p in self.dynamics_params), 'Q loss leaked into dynamics'
             qn = torch.nn.utils.clip_grad_norm_(self.q_params, self.config['q_grad_clip'], error_if_nonfinite=True)
+            q_before = [parameter.detach().clone() for parameter in self.q_params] if instrumented else None
+            q_clipped = (float(torch.sqrt(sum(parameter.grad.detach().square().sum()
+                                          for parameter in self.q_params))) if instrumented else None)
             self.q_optimizer.step()
+            if instrumented and self.device.type == 'cuda':
+                torch.cuda.synchronize(self.device)
+            q_runtime = time.perf_counter() - q_started if instrumented else None
+            if instrumented:
+                with torch.no_grad():
+                    q_update_norm = float(torch.sqrt(sum((parameter - old).square().sum()
+                                                        for parameter, old in zip(self.q_params, q_before))))
+                    q_parameter_norm = float(torch.sqrt(sum(parameter.square().sum()
+                                                           for parameter in self.q_params)))
+                    dynamics_initial_displacement = float(torch.sqrt(sum(
+                        (parameter - self.initial_model[name]).square().sum()
+                        for name, parameter in self.model.state_dict().items()
+                        if name.startswith('_dynamics.') and parameter.is_floating_point())))
+                    q_initial_displacement = float(torch.sqrt(sum(
+                        (parameter - self.initial_model[name]).square().sum()
+                        for name, parameter in self.model.state_dict().items()
+                        if name.startswith('_Qs.') and parameter.is_floating_point())))
             self.q_optimizer.zero_grad(set_to_none=True)
             self.dynamics_steps += 1
             self.q_steps += 1
@@ -280,8 +338,25 @@ class DynamicsCriticAdaptation:
             self.supervised_critic_positions += (len(batch) if not self.imagined_critic else
                                                  len(sequences) * self.objective_config.rollout_horizon)
         finally:
+            if forward_counter is not None:
+                forward_counter.stop()
             self.model.eval()
         self.assert_fixed()
+        diagnostic_after = self._fixed_probe() if diagnostic_due else None
+        diagnostic = None
+        if diagnostic_due:
+            diagnostic = dict(fixed_probe_dynamics_loss_before=diagnostic_before[0],
+                              fixed_probe_dynamics_loss_after=diagnostic_after[0],
+                              fixed_probe_q_loss_before=diagnostic_before[1],
+                              fixed_probe_q_loss_after=diagnostic_after[1],
+                              functional_prediction_change_l2=float(
+                                  (diagnostic_after[2] - diagnostic_before[2]).norm()),
+                              dynamics_component_gradient_norm=diagnostic_after[3],
+                              q_component_gradient_norm=diagnostic_after[4],
+                              component_gradient_alignment=None,
+                              alignment_reason='DISJOINT_TRAINABLE_PARAMETER_SETS',
+                              dynamics_optimizer_moments=self._moment_stats(self.dynamics_optimizer),
+                              q_optimizer_moments=self._moment_stats(self.q_optimizer))
         if self.device.type == 'cuda':
             torch.cuda.synchronize(self.device)
         self.update_seconds += time.perf_counter() - started
@@ -289,10 +364,75 @@ class DynamicsCriticAdaptation:
             decoded = math.two_hot_inv(logits, self.agent.cfg)
             probabilities = logits.softmax(-1)
             entropy = -(probabilities * logits.log_softmax(-1)).sum(-1).mean()
-        return dict(dynamics_loss=float(dyn.detach()), q_loss=float(q.detach()),
+        metrics = dict(dynamics_loss=float(dyn.detach()), q_loss=float(q.detach()),
                     dynamics_gradient_norm=float(dn), q_gradient_norm=float(qn),
                     q_prediction=float(decoded.mean()), q_target=float(target.mean()),
                     q_entropy=float(entropy), q_disagreement=float(decoded.std(0).mean()))
+        if instrumented:
+            self.update_hook(dict(environment_step=self.transitions,
+                dynamics_optimizer_step=self.dynamics_steps, q_optimizer_step=self.q_steps,
+                dynamics_loss=float(dyn.detach()), dynamics_horizon_losses=horizon_losses,
+                q_loss=float(q.detach()), q_position_losses=q_position_losses,
+                objective_coefficients=dict(dynamics=self.config['consistency_coef'],
+                                            q=self.config['value_coef']),
+                loss_component_definition='raw_unweighted_mean_per_horizon_or_q_position; total_loss_uses_configured_discount_and_normalization',
+                dynamics_raw_gradient_norm=trace.raw_gradient_norm,
+                dynamics_postclip_gradient_norm=trace.clipped_gradient_norm,
+                dynamics_parameter_update_norm=trace.displacement_norm,
+                dynamics_parameter_norm=trace.parameter_norm,
+                dynamics_displacement_from_initial=dynamics_initial_displacement,
+                q_raw_gradient_norm=float(qn), q_postclip_gradient_norm=q_clipped,
+                q_parameter_update_norm=q_update_norm, q_parameter_norm=q_parameter_norm,
+                q_displacement_from_initial=q_initial_displacement,
+                dynamics_learning_rate=self.dynamics_optimizer.param_groups[0]['lr'],
+                q_learning_rate=self.q_optimizer.param_groups[0]['lr'],
+                sampled_batch_steps=list(self.last_sample_steps),
+                sampled_sequence_steps=list(self.last_sequence_steps),
+                valid_real_transitions=len(batch),
+                valid_sequence_transitions=(len(sequences) * self.objective_config.rollout_horizon
+                                            if sequences is not None else 0),
+                forward_count=sum(forward_counter.counts.values()),
+                forward_components=forward_counter.counts,
+                forward_count_scope='top_level_component_module_calls',
+                predictor_loss_closure_calls=2 if self.update_strategy == 'sam_adam' and self.sam_radius > 0 else 1,
+                backward_count=3 if self.update_strategy == 'sam_adam' and self.sam_radius > 0 else 2,
+                optimizer_runtime_seconds=trace.wall_time,
+                q_optimizer_runtime_seconds=q_runtime,
+                sam_radius=self.sam_radius, sam_perturbation_norm=trace.epsilon_norm,
+                sam_base_loss=trace.loss, sam_perturbed_loss=trace.perturbed_loss,
+                sam_raw_gradient_norm=trace.raw_gradient_norm,
+                sam_gradient_norm=trace.sam_gradient_norm,
+                sam_gradient_cosine=trace.raw_sam_gradient_cosine,
+                sam_restoration_status=trace.restoration_status,
+                diagnostic=diagnostic))
+        return metrics
+
+    @staticmethod
+    def _moment_stats(optimizer):
+        with torch.no_grad():
+            return {name + '_l2': float(torch.sqrt(sum(
+                state[name].square().sum() for state in optimizer.state.values()
+                if name in state))) for name in ('exp_avg', 'exp_avg_sq')}
+
+    def _fixed_probe(self):
+        devices = [self.device.index or 0] if self.device.type == 'cuda' else []
+        q_training = self.model._Qs.training
+        try:
+            with torch.random.fork_rng(devices=devices):
+                self.model.eval()
+                dyn, q, _, _ = self.losses(self.fixed_probe_batch, self.fixed_probe_sequences)
+                dyn_grads = torch.autograd.grad(dyn, self.dynamics_params, retain_graph=True)
+                q_grads = torch.autograd.grad(q, self.q_params)
+                first = self.fixed_probe_batch[0]
+                with torch.no_grad():
+                    observation = first['observation'].to(self.device).unsqueeze(0)
+                    action = first['action'].to(self.device).unsqueeze(0)
+                    prediction = self.model.next(self.model.encode(observation, None), action, None).detach().clone()
+                return (float(dyn.detach()), float(q.detach()), prediction,
+                        float(torch.sqrt(sum(g.square().sum() for g in dyn_grads))),
+                        float(torch.sqrt(sum(g.square().sum() for g in q_grads))))
+        finally:
+            self.model._Qs.train(q_training)
 
     def parameter_audit(self):
         result = []

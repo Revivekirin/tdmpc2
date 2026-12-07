@@ -10,6 +10,7 @@ from .objectives import one_step_dynamics_mse
 from .predictor_update import predictor_step
 from .replay import AdaptationReplayBuffer
 from .schedule import UpdateSchedule
+from .training_protocol import ForwardCounter
 
 
 class NativeBudgetReached(Exception):
@@ -101,6 +102,10 @@ class DynamicsAdaptation:
         self.update_compute_time = 0.
         self.initial_predictor = deepcopy(model._dynamics.state_dict())
         self.last_metrics = dict(consistency_loss=None, predictor_gradient_norm=None, predictor_update_norm=None)
+        self.update_hook = None
+        self.diagnostic_interval = None
+        self.fixed_probe_batch = None
+        self.replay_step_ids = {}
 
     def fixed_state(self):
         return self.audit.fixed_state()
@@ -114,10 +119,16 @@ class DynamicsAdaptation:
     def observe(self, observation, commanded_action, next_observation, native_steps):
         if self.evaluating or not self.in_episode:
             raise RuntimeError('Replay addition requires an active adaptation episode.')
-        self.replay.append(tuple(x.detach().cpu().clone() for x in
-                                 (observation, commanded_action, next_observation)))
+        record = tuple(x.detach().cpu().clone() for x in
+                       (observation, commanded_action, next_observation))
+        self.replay.append(record)
         self.transitions += 1
         self.native_steps += native_steps
+        if self.update_hook is not None:
+            self.replay_step_ids[id(record)] = self.transitions
+            active = {id(item) for item in self.replay}
+            self.replay_step_ids = {key: value for key, value in self.replay_step_ids.items()
+                                    if key in active}
 
     def loss(self, batch):
         obs, action, next_obs = [torch.stack(x).to(self.device) for x in zip(*batch)]
@@ -142,11 +153,74 @@ class DynamicsAdaptation:
         started = time.perf_counter()
         for _ in range(count):
             batch = self.replay.sample(self.rng, self.settings['batch_size'])
-            trace = predictor_step(self.params, self.optimizer, lambda batch=batch: self.loss(batch),
-                                   strategy=self.update_strategy, sam_radius=self.sam_radius,
-                                   consistency_coef=self.coef, clip_norm=self.clip)
+            diagnostic_due = (self.update_hook is not None and self.diagnostic_interval and
+                              (self.gradient_steps + 1) % self.diagnostic_interval == 0)
+            if diagnostic_due and self.fixed_probe_batch is None:
+                self.fixed_probe_batch = deepcopy(batch)
+            diagnostic_before = self._fixed_probe() if diagnostic_due else None
+            forward_counter = ForwardCounter(self.model).start() if self.update_hook is not None else None
+            try:
+                trace = predictor_step(self.params, self.optimizer, lambda batch=batch: self.loss(batch),
+                                       strategy=self.update_strategy, sam_radius=self.sam_radius,
+                                       consistency_coef=self.coef, clip_norm=self.clip,
+                                       synchronize_timing=self.update_hook is not None)
+            finally:
+                if forward_counter is not None:
+                    forward_counter.stop()
             metrics.append([trace.loss, trace.preclip_norm, trace.displacement_norm])
             self.gradient_steps += 1
+            diagnostic_after = self._fixed_probe() if diagnostic_due else None
+            diagnostic = None
+            if diagnostic_due:
+                with torch.no_grad():
+                    moments = {name + '_l2': float(torch.sqrt(sum(
+                        state[name].square().sum() for state in self.optimizer.state.values()
+                        if name in state))) for name in ('exp_avg', 'exp_avg_sq')}
+                diagnostic = dict(fixed_probe_dynamics_loss_before=diagnostic_before[0],
+                    fixed_probe_dynamics_loss_after=diagnostic_after[0],
+                    functional_prediction_change_l2=float(
+                        (diagnostic_after[1]-diagnostic_before[1]).norm()),
+                    dynamics_component_gradient_norm=diagnostic_after[2],
+                    q_component_gradient_norm=None,
+                    component_gradient_alignment=None,
+                    alignment_reason='Q_FROZEN',
+                    dynamics_optimizer_moments=moments)
+            if self.update_hook is not None:
+                with torch.no_grad():
+                    initial = self.initial_predictor
+                    displacement = float(torch.sqrt(sum((parameter - initial[key]).square().sum()
+                        for key, parameter in self.model._dynamics.state_dict().items()
+                        if key in initial and parameter.is_floating_point())))
+                self.update_hook(dict(environment_step=self.transitions,
+                    dynamics_optimizer_step=self.gradient_steps, q_optimizer_step=0,
+                    dynamics_loss=trace.loss, dynamics_horizon_losses=[trace.loss],
+                    q_loss=None, q_position_losses=None,
+                    objective_coefficients=dict(dynamics=self.coef, q=0.),
+                    loss_component_definition='raw_one_step_dynamics_mean; q_not_trained',
+                    dynamics_raw_gradient_norm=trace.raw_gradient_norm,
+                    dynamics_postclip_gradient_norm=trace.clipped_gradient_norm,
+                    dynamics_parameter_update_norm=trace.displacement_norm,
+                    dynamics_parameter_norm=trace.parameter_norm,
+                    dynamics_displacement_from_initial=displacement,
+                    q_raw_gradient_norm=None, q_postclip_gradient_norm=None,
+                    q_parameter_update_norm=None, q_parameter_norm=None,
+                    dynamics_learning_rate=self.optimizer.param_groups[0]['lr'],
+                    q_learning_rate=None,
+                    sampled_batch_steps=[self.replay_step_ids.get(id(item)) for item in batch],
+                    valid_real_transitions=len(batch), valid_sequence_transitions=0,
+                    forward_count=sum(forward_counter.counts.values()),
+                    forward_components=forward_counter.counts,
+                    forward_count_scope='top_level_component_module_calls',
+                    predictor_loss_closure_calls=2 if self.update_strategy == 'sam_adam' and self.sam_radius > 0 else 1,
+                    backward_count=2 if self.update_strategy == 'sam_adam' and self.sam_radius > 0 else 1,
+                    optimizer_runtime_seconds=trace.wall_time,
+                    sam_radius=self.sam_radius, sam_perturbation_norm=trace.epsilon_norm,
+                    sam_base_loss=trace.loss, sam_perturbed_loss=trace.perturbed_loss,
+                    sam_raw_gradient_norm=trace.raw_gradient_norm,
+                    sam_gradient_norm=trace.sam_gradient_norm,
+                    sam_gradient_cosine=trace.raw_sam_gradient_cosine,
+                    sam_restoration_status=trace.restoration_status,
+                    diagnostic=diagnostic))
         self.optimizer.zero_grad(set_to_none=True)
         if self.device.type == 'cuda':
             torch.cuda.synchronize(self.device)
@@ -154,6 +228,19 @@ class DynamicsAdaptation:
         self.last_metrics = dict(zip(self.last_metrics, torch.tensor(metrics).mean(0).tolist()))
         self.assert_fixed()
         return self.last_metrics
+
+    def _fixed_probe(self):
+        devices = [self.device.index or 0] if self.device.type == 'cuda' else []
+        with torch.random.fork_rng(devices=devices):
+            loss = self.loss(self.fixed_probe_batch)
+            gradients = torch.autograd.grad(loss, self.params)
+            first = self.fixed_probe_batch[0]
+            with torch.no_grad():
+                obs, action = (first[0].to(self.device).unsqueeze(0),
+                               first[1].to(self.device).unsqueeze(0))
+                prediction = self.model.next(self.model.encode(obs, None), action, None).detach().clone()
+            return (float(loss.detach()), prediction,
+                    float(torch.sqrt(sum(g.square().sum() for g in gradients))))
 
     def end_episode(self):
         if self.evaluating or not self.in_episode:

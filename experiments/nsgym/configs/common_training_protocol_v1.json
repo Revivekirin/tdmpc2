@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "initial_update_interval": 5,
+  "initial_update_limit": 118,
+  "later_update_interval": 25,
+  "diagnostic_interval": 25,
+  "environment_milestones": [0, 300, 750, 1500, 2250, 3000, 5000, 7500, 10000, 20000, 30000],
+  "lightweight_snapshot_resume": "evaluation_only",
+  "full_snapshot_resume": "adapter_and_replay_reloadable_but_runner_restarts_partial_stream; environment_planner_and_global_rng_not_saved"
+}

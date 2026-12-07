@@ -28,6 +28,11 @@ def rows(p, data):
     with Path(p).open('x', newline='') as f:
         w = csv.DictWriter(f, list(data[0])); w.writeheader(); w.writerows(data)
 
+def json_scalar(value):
+    if isinstance(value,np.generic):
+        return value.item()
+    raise TypeError(f'Non-JSON environment value: {type(value).__name__}')
+
 
 def dependencies():
     # Support the local nested checkout as well as the normal server layout.
@@ -158,10 +163,12 @@ def error(agent,o,a,n):
     return v
 
 
-def rollout(agent,adapter,c,cond,schedule,seed,env,episode,training):
+def rollout(agent,adapter,c,cond,schedule,seed,env,episode,training,run_started=None):
     from research.dynamics_shift.runner import AdaptationRunner
     data=[];observations=[];actions=[]
     begin=0.
+    run_started=time.perf_counter() if run_started is None else run_started
+    episode_return=0.
     def reset(o,_episode):
         observations.append(o.copy())
         if training:adapter.begin_episode()
@@ -189,6 +196,7 @@ def rollout(agent,adapter,c,cond,schedule,seed,env,episode,training):
     for event,(mse,before) in runner.iter_steps(c['horizon']):
         t,o,action,n,r,term,trunc,info=(event.index,event.observation,event.action,
             event.next_observation,event.reward,event.terminated,event.truncated,event.info)
+        episode_return += float(r)
         force=env.unwrapped.data.actuator_force.copy(); model=env.unwrapped.model
         limited=model.actuator_forcelimited.astype(bool); bounds=model.actuator_forcerange
         force_sat=float(np.mean((force[limited]<=bounds[limited,0]+1e-6)|(force[limited]>=bounds[limited,1]-1e-6))) if limited.any() else None
@@ -203,7 +211,10 @@ def rollout(agent,adapter,c,cond,schedule,seed,env,episode,training):
             action_component_saturation=float((np.abs(action)>=.99).mean()),
             actuator_force_rms=float(np.sqrt(np.mean(force**2))),actuator_force_saturation=force_sat,
             force_limited_count=int(limited.sum()),actual_parameter=env.readback(),nominal_parameter=env.nominal_value,
-            terminated=term,truncated=trunc))
+            terminated=term,truncated=trunc,episode_return_so_far=episode_return,
+            replay_size=len(adapter.replay), physical_condition=cond,
+            model_version=dict(dynamics=adapter.gradient_steps,q=0),
+            runtime_seconds=time.perf_counter()-run_started))
         observations.append(n.copy());actions.append(action.copy());o=n
         yield data[-1], observations, actions
         if term or trunc: break
@@ -236,8 +247,12 @@ def snapshot(out,agent,adapter,c,identity,aux_before,actual_parameter,nominal_pa
 
 
 def run_one(a,c,out,cond,method,schedule,seed):
+    from research.dynamics_shift.training_protocol import TrainingProtocol, model_snapshot, normalize_update_record
+    protocol=TrainingProtocol.load(Path(a.training_protocol)) if getattr(a,'training_protocol',None) else None
     out.mkdir(parents=True,exist_ok=False)
     agent,meta=load_agent(a);adapter=make_adapter(agent,c,method,seed);seeded(seed)
+    if protocol:
+        adapter.diagnostic_interval=protocol.diagnostic_interval
     initial=tree_hash(agent.model.state_dict());fixed=tree_hash(adapter.fixed_state());aux=tree_hash(aux_state(agent))
     identity=dict(**cond,method=method,schedule=schedule,adaptation_seed=seed,synthetic=a.synthetic)
     js(out/'manifest.json',dict(version=1,identity=identity,configuration=c,checkpoint_sha256=None if a.synthetic else SHA,
@@ -245,10 +260,37 @@ def run_one(a,c,out,cond,method,schedule,seed):
         source_hashes=source_hashes(a),
         versions={k:__import__('importlib.metadata',fromlist=['version']).version(k) for k in ('torch','numpy','gymnasium','mujoco','ns_gym')},
         checkpoint_metadata=meta,initial_model_hash=initial,initial_fixed_hash=fixed,initial_auxiliary_hash=aux,
-        agent_inputs=['observation','action','next_observation'],snapshot_resume='evaluation_only'))
+        agent_inputs=['observation','action','next_observation'],snapshot_resume='evaluation_only',
+        training_protocol=protocol.settings if protocol else None,
+        training_protocol_sha256=digest(Path(a.training_protocol)) if protocol else None,
+        training_protocol_code_sha256=digest(ROOT/'tdmpc2/research/dynamics_shift/training_protocol.py')
+            if protocol else None))
     sources=source_hashes(a)
     step_rows=[];ep_rows=[]
+    started=time.perf_counter()
     env=environment(c,cond,schedule)
+    env_log=(out/'environment_steps.jsonl').open('x') if protocol else None
+    update_log=(out/'optimizer_updates.jsonl').open('x') if protocol and method!='frozen' else None
+    if update_log:
+        def on_update(update):
+            update['adaptation_seed']=seed
+            update['physical_condition']=cond
+            update['model_version']=dict(dynamics=adapter.gradient_steps,q=0)
+            update_log.write(json.dumps(normalize_update_record(update),allow_nan=False)+'\n')
+            update_log.flush()
+            if protocol.update_snapshot_due(adapter.gradient_steps):
+                path=out/'lightweight'/f'update-{adapter.gradient_steps:07d}.pt'
+                size=model_snapshot(path,
+                    model=agent.model,identity=identity,
+                    environment_step=adapter.transitions,
+                    dynamics_step=adapter.gradient_steps,q_step=0,
+                    parent_sha256=SHA if not a.synthetic else '',protocol=protocol)
+                with (out/'lightweight'/'index.jsonl').open('a') as index:
+                    index.write(json.dumps(dict(path=str(path),
+                        environment_step=adapter.transitions,
+                        dynamics_optimizer_step=adapter.gradient_steps,
+                        q_optimizer_step=0,bytes=size))+'\n')
+        adapter.update_hook=on_update
     try:
         snapshot(out,agent,adapter,c,identity,aux,env.readback(),env.nominal_value,sources,
                  meta.get('optimizer_sha256'))
@@ -257,14 +299,22 @@ def run_one(a,c,out,cond,method,schedule,seed):
             ctrlrange=env.unwrapped.model.actuator_ctrlrange.tolist(),dt=env.unwrapped.dt))
         for ep in range(c['episodes_per_stream']):
             episode_rows=[]
-            for row,obs,acts in rollout(agent,adapter,c,cond,schedule,seed,env,ep,True):
+            for row,obs,acts in rollout(agent,adapter,c,cond,schedule,seed,env,ep,True,
+                                        run_started=started):
                 step_rows.append(row);episode_rows.append(row)
-                if adapter.transitions in c['snapshot_budgets']:
+                if env_log:
+                    env_log.write(json.dumps(row,allow_nan=False,default=json_scalar)+'\n')
+                    env_log.flush()
+                if adapter.transitions in c['snapshot_budgets'] or (
+                        protocol and protocol.environment_snapshot_due(
+                            adapter.transitions,c['horizon']*c['episodes_per_stream'])):
                     snapshot(out,agent,adapter,c,identity,aux,env.readback(),env.nominal_value,sources,
                              meta.get('optimizer_sha256'))
             np.savez_compressed(out/f'online-{ep:03d}.npz',observations=np.array(obs),actions=np.array(acts))
             ep_rows.append(dict(episode=ep,adaptation_seed=seed,online_return=sum(x['reward'] for x in episode_rows),steps=len(episode_rows)))
         adapter.assert_fixed(); assert tree_hash(aux_state(agent))==aux
+        if protocol and source_hashes(a)!=sources:
+            raise RuntimeError('Source files changed during training')
         if not a.synthetic:assert digest(Path(a.checkpoint)/'model.pt')==SHA
         assert (tree_hash(agent.model.state_dict())==initial)==(method=='frozen')
         rows(out/'online_steps.csv',step_rows);rows(out/'online_episodes.csv',ep_rows)
@@ -272,7 +322,10 @@ def run_one(a,c,out,cond,method,schedule,seed):
             initial_model_hash=initial,final_model_hash=tree_hash(agent.model.state_dict()),
             initial_fixed_hash=fixed,final_fixed_hash=tree_hash(adapter.fixed_state()),auxiliary_hash=aux,
             finite_losses=all(np.isfinite(x['training_loss']) for x in step_rows if x['training_loss'] is not None)))
-    finally:env.close()
+    finally:
+        if env_log:env_log.close()
+        if update_log:update_log.close()
+        env.close()
 
 
 def run_experiment(a,c):
@@ -345,6 +398,8 @@ def main():
     p.add_argument('--predictor-strategy',choices=['adam','sam_adam'])
     p.add_argument('--sam-radius',type=float)
     p.add_argument('--snapshot-budgets',nargs='+',type=int)
+    p.add_argument('--training-protocol',type=Path,
+                   help='Versioned common instrumentation and snapshot protocol for new runs')
     a=p.parse_args()
     if a.synthetic and a.command=='run':p.error('Synthetic is restricted to smoke')
     if a.resume and a.command!='run':p.error('--resume is supported only for run')
@@ -352,6 +407,10 @@ def main():
     if a.predictor_strategy is not None:c['predictor_update_strategy']=a.predictor_strategy
     if a.sam_radius is not None:c['sam_radius']=a.sam_radius
     if a.snapshot_budgets is not None:c['snapshot_budgets']=a.snapshot_budgets
+    if a.training_protocol and a.command=='run' and not a.dry_run:
+        from research.dynamics_shift.training_protocol import TrainingProtocol, require_clean_revision
+        TrainingProtocol.load(a.training_protocol)
+        require_clean_revision(ROOT)
     if not 0 <= c.get('sam_radius',0.) < float('inf'):p.error('Invalid SAM radius')
     if c.get('predictor_update_strategy','adam')=='adam' and c.get('sam_radius',0.)!=0.:
         p.error('Adam requires a zero SAM radius')
