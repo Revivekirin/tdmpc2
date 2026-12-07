@@ -26,6 +26,35 @@ def module(name, path):
 cross = module("research_cross_dynamics_direct", "tdmpc2/research/dynamics_shift/cross_dynamics.py")
 flat = module("research_flatness_direct", "tdmpc2/research/dynamics_shift/flatness.py")
 grid = module("research_cross_grid_direct", "experiments/nsgym/scripts/run_cross_dynamics_grid.py")
+sharp_grid = module("research_sharp_grid_direct", "experiments/nsgym/scripts/run_cross_sharpness_grid.py")
+sharp_analysis = module("research_sharp_analysis_direct", "experiments/nsgym/scripts/analyze_cross_sharpness.py")
+
+
+def test_final_sharpness_grid_covers_each_matched_checkpoint_and_bank():
+    inventory = [dict(method=method, training_parameter=parameter, adaptation_seed=seed)
+                 for method in ("D-Adam", "D-SAM", "DQ-Adam", "DQ-SAM")
+                 for parameter in ("bthigh_damping", "torso_mass")
+                 for seed in (42000001, 42000002, 42000003)]
+    cells = sharp_grid.cells(inventory)
+    assert len(cells) == 144
+    assert len({(r["method"], r["training_parameter"], r["adaptation_seed"], severity, bank)
+                for r, severity, bank in cells}) == 144
+    assert {severity for _, severity, _ in cells} == {1., 1.5}
+    assert {bank for _, _, bank in cells} == {43000001, 43000002, 43000003}
+
+
+def test_final_sharpness_pairing_uses_same_adaptation_and_bank_seeds():
+    index = {}
+    for adapt_index, adapt in enumerate(sharp_analysis.ADAPT):
+        for bank_index, bank in enumerate(sharp_analysis.BANK_SEEDS):
+            base = 10 * adapt_index + bank_index
+            for method, delta in (("D-Adam", 0), ("D-SAM", (-1, 2, 5)[adapt_index])):
+                index["bthigh_damping", 1.5, method, adapt, bank, .001] = {
+                    "finite_radius_loss_increase": base + delta}
+    result = sharp_analysis.paired_metric(index, "bthigh_damping", 1.5, .001,
+                                          "D-SAM", "D-Adam", "finite_radius_loss_increase")
+    assert result["mean_difference"] == pytest.approx(2.)
+    assert result["adaptation_seed_differences"] == pytest.approx([-1., 2., 5.])
 
 
 def test_full_shards_partition_registered_checkpoints():
