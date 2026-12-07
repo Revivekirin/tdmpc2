@@ -20,6 +20,8 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--inventory", type=Path,
                         help="Relocated audit inventory; its SHA-256 must match audit_reference.json")
+    parser.add_argument("--optimizer-map", type=Path,
+                        help="Measured optimizer_step_mapping.csv for additional optimizer-axis figures")
     args = parser.parse_args()
     if args.output_dir.exists():
         parser.error(f"Output already exists: {args.output_dir}")
@@ -29,6 +31,20 @@ def main() -> int:
         parser.error("Inventory SHA-256 differs from the evaluation audit reference")
     rows = load_inventory(inventory_path)
     render_coverage(rows, args.output_dir)
+    optimizer = {}
+    if args.optimizer_map:
+        with args.optimizer_map.open(newline="") as stream:
+            for item in csv.DictReader(stream):
+                optimizer[item["label"], item["environment_steps"]] = item
+
+    def optimizer_rows(rows, field):
+        result = []
+        for item in rows:
+            counter = optimizer.get((item["method"], item["environment_steps"]), {}).get(field)
+            if counter not in (None, ""):
+                result.append(dict(item, **{field: counter}))
+        return result
+
     control = args.input_dir / "tables/control_summary.csv"
     if control.is_file() and control.stat().st_size:
         with control.open(newline="") as stream:
@@ -36,6 +52,13 @@ def main() -> int:
                 row["comparison_group"] + " / " + row["evaluation_environment"]))
                     for row in csv.DictReader(stream)]
         render_control_summary(rows, args.output_dir)
+        if optimizer:
+            for field, stem, label in (("dynamics_optimizer_steps", "dynamics-optimizer-", "Dynamics optimizer steps"),
+                                       ("joint_optimizer_steps", "joint-optimizer-", "Joint optimizer steps")):
+                mapped = optimizer_rows(rows, field)
+                if mapped:
+                    render_control_summary(mapped, args.output_dir, stem_prefix=stem,
+                                           x_field=field, x_label=label)
     prediction = args.input_dir / "tables/prediction_summary.csv"
     if prediction.is_file() and prediction.stat().st_size:
         with prediction.open(newline="") as stream:
@@ -44,7 +67,17 @@ def main() -> int:
                 " / H" + row["horizon"]),
                 mean_return=row["mean_latent_mse"]) for row in csv.DictReader(stream)]
         render_control_summary(rows, args.output_dir, title="Measured latent prediction error",
-                               y_label="Mean latent MSE", stem_prefix="prediction-")
+                               y_label="Mean latent MSE", stem_prefix="prediction-",
+                               y_min_zero=True)
+        if optimizer:
+            for field, stem, label in (("dynamics_optimizer_steps", "dynamics-optimizer-prediction-", "Dynamics optimizer steps"),
+                                       ("joint_optimizer_steps", "joint-optimizer-prediction-", "Joint optimizer steps")):
+                mapped = optimizer_rows(rows, field)
+                if mapped:
+                    render_control_summary(mapped, args.output_dir,
+                                           title="Measured latent prediction error",
+                                           y_label="Mean latent MSE", stem_prefix=stem,
+                                           y_min_zero=True, x_field=field, x_label=label)
     return 0
 
 

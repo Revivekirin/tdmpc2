@@ -56,6 +56,14 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--nominal-checkpoint", type=Path)
     parser.add_argument("--bank-dir", type=Path)
+    parser.add_argument("--catalog", type=Path,
+                        help="Validated cohort_checkpoints.csv for exact checkpoint selection.")
+    parser.add_argument("--reuse-from", type=Path,
+                        help="Reuse exact PASS control/prediction jobs from an existing evaluation.")
+    parser.add_argument("--catalog-label", action="append",
+                        help="With --catalog, select only these cohort labels; repeat as needed.")
+    parser.add_argument("--final-only", action="store_true",
+                        help="With --catalog, select the largest saved budget in each cohort label.")
     parser.add_argument("--run-prefix", action="append",
                         help="Override run_prefixes from the protocol; repeat to select cohorts.")
     parser.add_argument("--method", action="append", help="Override method selection.")
@@ -74,6 +82,13 @@ def main() -> int:
     parser.add_argument("--geometry-directions", type=int, default=4)
     parser.add_argument("--geometry-lanczos-iterations", type=int, default=3)
     args = parser.parse_args()
+    if args.final_only and not args.catalog:
+        parser.error("--final-only requires --catalog")
+    if args.catalog_label and not args.catalog:
+        parser.error("--catalog-label requires --catalog")
+    if args.catalog and any((args.run_prefix, args.method, args.adaptation_seed,
+                             args.snapshot_budget)):
+        parser.error("--catalog cannot be combined with run/method/seed/budget overrides")
     metrics = args.metrics.split(",")
     if not args.dry_run and (not set(metrics) <= {"control", "prediction", "geometry"} or args.device != "cuda"):
         parser.error("Execution currently supports control,prediction,geometry on CUDA only")
@@ -119,6 +134,48 @@ def main() -> int:
         protocol["selection"]["bank_parameters"] = args.bank_parameter
     if args.bank_severity is not None:
         protocol["selection"]["bank_severities"] = args.bank_severity
+    if args.catalog:
+        catalog_manifest = json.loads((args.catalog.parent / "manifest.json").read_text())
+        if catalog_manifest.get("inventory_sha256") != hashlib.sha256(args.inventory.read_bytes()).hexdigest():
+            parser.error("Catalog inventory SHA-256 differs from --inventory")
+        with args.catalog.open(newline="") as stream:
+            catalog_rows = list(csv.DictReader(stream))
+        if args.catalog_label:
+            catalog_rows = [row for row in catalog_rows if row["label"] in args.catalog_label]
+        if not catalog_rows:
+            parser.error("Catalog has no checkpoints")
+        if args.final_only:
+            final = {}
+            for row in catalog_rows:
+                label = row["label"]
+                budget = int(row["environment_steps"])
+                if label not in final or budget > int(final[label]["environment_steps"]):
+                    final[label] = row
+                elif budget == int(final[label]["environment_steps"]):
+                    parser.error("Catalog has duplicate final budget for " + label)
+            catalog_rows = list(final.values())
+        invalid = [row["label"] for row in catalog_rows
+                   if row.get("catalog_load_status") != "PASS"]
+        if invalid:
+            parser.error("Catalog selection requires load PASS: " + ", ".join(invalid))
+        labels = {row["checkpoint_id"]: row["label"] for row in catalog_rows}
+        if len(labels) != len(catalog_rows):
+            parser.error("Catalog repeats a checkpoint identity")
+        by_id = {row["checkpoint_id"]: row for row in inventory}
+        if set(labels) - by_id.keys():
+            parser.error("Catalog checkpoint identity is absent from inventory")
+        for row in catalog_rows:
+            if by_id[row["checkpoint_id"]]["checkpoint_sha256"] != row["checkpoint_sha256"]:
+                parser.error("Catalog checkpoint SHA-256 differs from inventory")
+        for row in inventory:
+            if row["checkpoint_id"] in labels:
+                row["catalog_label"] = labels[row["checkpoint_id"]]
+                row["evaluation_eligibility"] = "ELIGIBLE"
+        preserved = {key: protocol["selection"].get(key)
+                     for key in ("comparison_group", "bank_seeds", "bank_parameters", "bank_severities")}
+        protocol["selection"] = {key: value for key, value in preserved.items() if value is not None}
+        protocol["selection"]["checkpoint_ids"] = sorted(labels)
+        protocol["selection"]["catalog_sha256"] = hashlib.sha256(args.catalog.read_bytes()).hexdigest()
     if "geometry" in metrics:
         protocol["geometry"] = dict(radii=args.geometry_radii or [0.0001],
                                     directions=args.geometry_directions,
@@ -127,6 +184,12 @@ def main() -> int:
     plan = make_plan(inventory, protocol, metrics, bank_dir=args.bank_dir)
     if plan["checkpoint_count"] == 0:
         parser.error("No eligible checkpoints match the selected run, method, seed, budget, and environment")
+    reusable = {}
+    reuse_plan_sha = None
+    if args.reuse_from and not args.dry_run:
+        from research.dynamics_shift.evaluation_reuse import reusable_results
+        reusable = reusable_results(args.reuse_from, plan["jobs"], protocol, nominal_sha)
+        reuse_plan_sha = hashlib.sha256((args.reuse_from / "evaluation_plan.json").read_bytes()).hexdigest()
     if args.resume:
         previous = json.loads((args.output_dir / "evaluation_plan.json").read_text())
         if [row["job_id"] for row in previous["jobs"]] != [row["job_id"] for row in plan["jobs"]]:
@@ -137,6 +200,8 @@ def main() -> int:
         manifest = json.loads((args.output_dir / "manifest.json").read_text())
         if manifest.get("nominal_checkpoint_sha256") != nominal_sha:
             parser.error("Resume nominal checkpoint identity changed")
+        if manifest.get("reuse_source_plan_sha256") != reuse_plan_sha:
+            parser.error("Resume reuse-source plan identity changed")
     else:
         args.output_dir.mkdir(parents=True, exist_ok=False)
         write_json(args.output_dir / "evaluation_plan.json", plan)
@@ -147,6 +212,7 @@ def main() -> int:
             evaluation_cli_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             protocol_sha256=plan["protocol_sha256"], device=args.device,
             nominal_checkpoint_sha256=nominal_sha,
+            reuse_source_plan_sha256=reuse_plan_sha,
             execution="NOT_RUN" if args.dry_run else "SELECTED_EVALUATION"))
         write_json(args.output_dir / "audit_reference.json",
                    dict(inventory=str(args.inventory.resolve()),
@@ -206,7 +272,9 @@ def main() -> int:
                 raise ValueError("Resume record identity mismatch")
         if result is None:
             try:
-                if job["metric"] == "control":
+                if job["job_id"] in reusable:
+                    result = reusable[job["job_id"]]
+                elif job["metric"] == "control":
                     result = control_job(
                         job, args.nominal_checkpoint,
                         horizon=protocol["evaluation"]["episode_horizon"],
@@ -233,7 +301,7 @@ def main() -> int:
             continue
         records.append(dict(job_id=job["job_id"], checkpoint_id=job["checkpoint_id"],
                             comparison_group=comparison_group,
-                            method=source["method"], shift_parameter=source["shift_parameter"],
+                            method=source.get("catalog_label", source["method"]), shift_parameter=source["shift_parameter"],
                             shift_value=source["shift_value"],
                             adaptation_seed=source["adaptation_seed"],
                             environment_steps=source["environment_steps"],
@@ -264,7 +332,7 @@ def main() -> int:
                                     comparison_group=(
                                         protocol.get("selection", {}).get("comparison_group")
                                         or job["checkpoint_id"]),
-                                    method=source["method"], adaptation_seed=source["adaptation_seed"],
+                                    method=source.get("catalog_label", source["method"]), adaptation_seed=source["adaptation_seed"],
                                     shift_parameter=source["shift_parameter"],
                                     shift_value=source["shift_value"],
                                     environment_steps=source["environment_steps"],
@@ -281,7 +349,7 @@ def main() -> int:
         payload = json.loads((args.output_dir / "raw/geometry" / (job["job_id"] + ".json")).read_text())
         source = by_id[job["checkpoint_id"]]
         geometry_rows.extend(dict(job_id=job["job_id"], checkpoint_id=job["checkpoint_id"],
-                                  method=source["method"], environment_steps=source["environment_steps"],
+                                  method=source.get("catalog_label", source["method"]), environment_steps=source["environment_steps"],
                                   adaptation_seed=source["adaptation_seed"],
                                   bank_sha256=job["bank_sha256"], bank_seed=job["evaluation_seed"],
                                   bank_condition=json.dumps(job["environment"], sort_keys=True),

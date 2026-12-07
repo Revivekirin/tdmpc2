@@ -1,0 +1,18 @@
+{
+  "shift_parameter": "torso_mass",
+  "shift_value": 1.5,
+  "adaptation_seed": 42000001,
+  "cohorts": [
+    {"label": "Nominal 750k reference", "run_prefix": "tdmpc2-nominal-750k/checkpoint-000750000", "nominal": true},
+    {"label": "Frozen fixed", "run_prefix": "dynamics-only-adam/runs/fixed-frozen/torso_mass-k1.5-frozen-seed42000001"},
+    {"label": "D1 Adam fixed", "run_prefix": "dynamics-only-adam/runs/fixed-decision/torso_mass-k1.5-decision-seed42000001"},
+    {"label": "D1 SAM fixed", "run_prefix": "dynamics-only-sam/torso_mass-k1.5-seed42000001/torso_mass-k1.5-decision-seed42000001"},
+    {"label": "DQ1 Adam fixed", "run_prefix": "dynamics-q-adam/runs/fixed-decision/torso_mass-k1.5-dynamics-q-seed42000001"},
+    {"label": "DQ1 SAM fixed", "run_prefix": "dynamics-q-sam/torso_mass-k1.5-seed42000001/torso_mass-k1.5-dynamics-q-seed42000001"},
+    {"label": "Objective A", "run_prefix": "halfcheetah-objective-matrix/full/A/runs/torso_mass-k1.5-dynamics-q-seed42000001"},
+    {"label": "Objective B", "run_prefix": "halfcheetah-objective-matrix/full/B/runs/torso_mass-k1.5-dynamics-q-seed42000001"},
+    {"label": "Objective C", "run_prefix": "halfcheetah-objective-matrix/full/C/runs/torso_mass-k1.5-dynamics-q-seed42000001"},
+    {"label": "Objective D", "run_prefix": "halfcheetah-objective-matrix/full/D/runs/torso_mass-k1.5-dynamics-q-seed42000001"},
+    {"label": "Full Joint RL", "run_prefix": "full-joint-rl/runs-fixed/torso_mass-k1.5-full-joint-seed42000001"}
+  ]
+}

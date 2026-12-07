@@ -26,6 +26,18 @@ class CoveragePlotTests(unittest.TestCase):
             figures = render_control_summary([point], root / "single")
             self.assertEqual(len(figures), 1)
             self.assertIn("Measured control return", figures[0].read_text())
+            self.assertNotIn("<polyline", figures[0].read_text())
+            second = dict(point, environment_steps=750, mean_return=-2.0)
+            lines = render_control_summary([point, second], root / "single",
+                                           stem_prefix="trajectory-")
+            self.assertIn("<polyline", lines[0].read_text())
+            mse = dict(point, mean_return=0.0008, dynamics_optimizer_steps=8)
+            figure = render_control_summary([mse], root / "single", stem_prefix="mse-",
+                                            y_min_zero=True,
+                                            x_field="dynamics_optimizer_steps",
+                                            x_label="Dynamics optimizer steps")[0].read_text()
+            self.assertIn("Dynamics optimizer steps", figure)
+            self.assertNotIn(">-0.", figure)
 
 
 if __name__ == "__main__":

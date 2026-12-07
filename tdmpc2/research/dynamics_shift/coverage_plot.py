@@ -55,7 +55,9 @@ def render_coverage(rows: list[dict[str, Any]], output: Path) -> None:
 def render_control_summary(rows: list[dict[str, Any]], output: Path, *,
                            title: str = "Measured control return",
                            y_label: str = "Mean episode return",
-                           stem_prefix: str = "control-") -> list[Path]:
+                           stem_prefix: str = "control-", y_min_zero: bool = False,
+                           x_field: str = "environment_steps",
+                           x_label: str = "Environment steps") -> list[Path]:
     """Draw only measured checkpoint points, separated by evaluation condition."""
     by_environment: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -63,7 +65,7 @@ def render_control_summary(rows: list[dict[str, Any]], output: Path, *,
     files = []
     colors = ("#176b88", "#c14f31", "#6b569b", "#438149", "#b08725")
     for environment, group in sorted(by_environment.items()):
-        points = [(row, int(row["environment_steps"]), float(row["mean_return"]))
+        points = [(row, int(row[x_field]), float(row["mean_return"]))
                   for row in group]
         x_values = [step for _, step, _ in points]
         y_values = [value for _, _, value in points]
@@ -75,6 +77,10 @@ def render_control_summary(rows: list[dict[str, Any]], output: Path, *,
         if bottom == top:
             bottom -= 1
             top += 1
+        if y_min_zero:
+            bottom = max(0.0, bottom)
+            if top <= bottom:
+                top = bottom + max(abs(bottom) * 0.1, 1e-6)
         methods = sorted({str(row["method"]) for row, _, _ in points})
         palette = {method: colors[int(hashlib.sha256(method.encode()).hexdigest(), 16) % len(colors)]
                    for method in methods}
@@ -84,12 +90,23 @@ def render_control_summary(rows: list[dict[str, Any]], output: Path, *,
                  f'<text x="60" y="48" font-size="11" font-family="sans-serif">{escape(environment)}</text>',
                  '<line x1="70" y1="410" x2="710" y2="410" stroke="black"/>',
                  '<line x1="70" y1="80" x2="70" y2="410" stroke="black"/>',
-                 '<text x="340" y="452" font-size="12" font-family="sans-serif">Environment steps</text>',
+                 f'<text x="340" y="452" font-size="12" font-family="sans-serif">{escape(x_label)}</text>',
                  f'<text x="75" y="72" font-size="12" font-family="sans-serif">{escape(y_label)}</text>',
                  f'<text x="70" y="428" font-size="10">{left}</text>',
                  f'<text x="670" y="428" font-size="10">{right}</text>',
                  f'<text x="12" y="410" font-size="10">{bottom:.3g}</text>',
                  f'<text x="12" y="85" font-size="10">{top:.3g}</text>']
+        by_method: dict[str, list[tuple[int, float]]] = {}
+        for row, step, value in points:
+            by_method.setdefault(str(row["method"]), []).append((step, value))
+        for method, series in by_method.items():
+            if len(series) < 2:
+                continue
+            vertices = [(70 + 640 * (step - left) / (right - left),
+                         410 - 330 * (value - bottom) / (top - bottom))
+                        for step, value in sorted(series)]
+            lines.append(f'<polyline points="{" ".join(f"{x:.2f},{y:.2f}" for x, y in vertices)}" '
+                         f'fill="none" stroke="{palette[method]}" stroke-width="2"/>')
         for row, step, value in points:
             x = 70 + 640 * (step - left) / (right - left)
             y = 410 - 330 * (value - bottom) / (top - bottom)

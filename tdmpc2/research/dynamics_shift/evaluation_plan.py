@@ -54,6 +54,9 @@ def make_plan(inventory: list[dict[str, Any]], protocol: dict[str, Any],
     if not isinstance(selection, dict):
         raise ValueError("Selection must be a mapping")
     def selected(row: dict[str, Any]) -> bool:
+        ids = selection.get("checkpoint_ids")
+        if ids is not None and row.get("checkpoint_id") not in ids:
+            return False
         prefixes = selection.get("run_prefixes")
         if prefixes is not None and not any(
                 str(row.get("run_id", "")) == prefix.rstrip("/") or
