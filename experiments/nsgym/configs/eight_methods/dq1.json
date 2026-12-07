@@ -30,5 +30,14 @@
   "temporal_discount": 0.5,
   "normalization_mode": "horizon",
   "freeze_q": false,
-  "environment_mode": "fixed"
+  "environment_mode": "fixed",
+  "snapshot_budgets": [
+    0,
+    300,
+    750,
+    1500,
+    2250,
+    3000
+  ],
+  "training_monitor_required": true
 }

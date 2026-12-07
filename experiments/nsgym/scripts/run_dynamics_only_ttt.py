@@ -248,9 +248,21 @@ def snapshot(out,agent,adapter,c,identity,aux_before,actual_parameter,nominal_pa
 
 def run_one(a,c,out,cond,method,schedule,seed):
     from research.dynamics_shift.training_protocol import TrainingProtocol, model_snapshot, normalize_update_record
+    from research.dynamics_shift.training_prediction import TrainingPredictionMonitor
     protocol=TrainingProtocol.load(Path(a.training_protocol)) if getattr(a,'training_protocol',None) else None
     out.mkdir(parents=True,exist_ok=False)
     agent,meta=load_agent(a);adapter=make_adapter(agent,c,method,seed);seeded(seed)
+    monitor=(TrainingPredictionMonitor(agent.model,nominal_bank=a.nominal_bank_dir,
+        shifted_bank=a.shifted_bank_dir,parameter=cond['parameter'],severity=cond['severity'],
+        adaptation_seed=seed,method='D1',optimizer=adapter.update_strategy,
+        nominal_sha256=SHA,dynamics_horizon=1,settings=read(a.prediction_monitor_config))
+        if getattr(a,'prediction_monitor_config',None) else None)
+    monitor_sources=({str(p.resolve()):digest(p) for p in
+        (a.prediction_monitor_config,
+         ROOT/'tdmpc2/research/dynamics_shift/training_prediction.py',
+         ROOT/'tdmpc2/research/dynamics_shift/prediction_metrics.py',
+         ROOT/'tdmpc2/research/dynamics_shift/evaluation_bank.py')}
+        if monitor else {})
     if protocol:
         adapter.diagnostic_interval=protocol.diagnostic_interval
     initial=tree_hash(agent.model.state_dict());fixed=tree_hash(adapter.fixed_state());aux=tree_hash(aux_state(agent))
@@ -264,13 +276,25 @@ def run_one(a,c,out,cond,method,schedule,seed):
         training_protocol=protocol.settings if protocol else None,
         training_protocol_sha256=digest(Path(a.training_protocol)) if protocol else None,
         training_protocol_code_sha256=digest(ROOT/'tdmpc2/research/dynamics_shift/training_protocol.py')
-            if protocol else None))
+            if protocol else None,prediction_monitor=monitor.bank_sources if monitor else None,
+        prediction_monitor_settings=read(a.prediction_monitor_config) if monitor else None,
+        prediction_monitor_source_hashes=monitor_sources))
     sources=source_hashes(a)
     step_rows=[];ep_rows=[]
     started=time.perf_counter()
     env=environment(c,cond,schedule)
     env_log=(out/'environment_steps.jsonl').open('x') if protocol else None
     update_log=(out/'optimizer_updates.jsonl').open('x') if protocol and method!='frozen' else None
+    monitor_log=(out/'training_prediction.jsonl').open('x') if monitor else None
+    monitored=set()
+    def record_prediction(trigger):
+        if monitor is None:return
+        key=(adapter.transitions,adapter.gradient_steps)
+        if key in monitored:return
+        for item in monitor.evaluate(environment_step=adapter.transitions,
+                optimizer_step=adapter.gradient_steps,q_optimizer_step=0,trigger=trigger):
+            monitor_log.write(json.dumps(item,allow_nan=False)+'\n')
+        monitor_log.flush();monitored.add(key)
     if update_log:
         def on_update(update):
             update['adaptation_seed']=seed
@@ -290,10 +314,13 @@ def run_one(a,c,out,cond,method,schedule,seed):
                         environment_step=adapter.transitions,
                         dynamics_optimizer_step=adapter.gradient_steps,
                         q_optimizer_step=0,bytes=size))+'\n')
+            if monitor and adapter.gradient_steps % monitor.update_interval==0:
+                record_prediction('optimizer_interval')
         adapter.update_hook=on_update
     try:
         snapshot(out,agent,adapter,c,identity,aux,env.readback(),env.nominal_value,sources,
                  meta.get('optimizer_sha256'))
+        record_prediction('initial')
         js(out/'actuator_contract.json',dict(forcelimited=env.unwrapped.model.actuator_forcelimited.tolist(),
             forcerange=env.unwrapped.model.actuator_forcerange.tolist(),gear=env.unwrapped.model.actuator_gear.tolist(),
             ctrlrange=env.unwrapped.model.actuator_ctrlrange.tolist(),dt=env.unwrapped.dt))
@@ -310,14 +337,21 @@ def run_one(a,c,out,cond,method,schedule,seed):
                             adapter.transitions,c['horizon']*c['episodes_per_stream'])):
                     snapshot(out,agent,adapter,c,identity,aux,env.readback(),env.nominal_value,sources,
                              meta.get('optimizer_sha256'))
+                    record_prediction('environment_milestone')
             np.savez_compressed(out/f'online-{ep:03d}.npz',observations=np.array(obs),actions=np.array(acts))
             ep_rows.append(dict(episode=ep,adaptation_seed=seed,online_return=sum(x['reward'] for x in episode_rows),steps=len(episode_rows)))
+        record_prediction('final')
         adapter.assert_fixed(); assert tree_hash(aux_state(agent))==aux
         if protocol and source_hashes(a)!=sources:
             raise RuntimeError('Source files changed during training')
+        if monitor and any(digest(Path(path))!=expected for path,expected in monitor_sources.items()):
+            raise RuntimeError('Prediction monitor source changed during training')
         if not a.synthetic:assert digest(Path(a.checkpoint)/'model.pt')==SHA
         assert (tree_hash(agent.model.state_dict())==initial)==(method=='frozen')
         rows(out/'online_steps.csv',step_rows);rows(out/'online_episodes.csv',ep_rows)
+        if monitor:
+            rows(out/'training_prediction.csv',[json.loads(line) for line in
+                (out/'training_prediction.jsonl').read_text().splitlines()])
         js(out/'completion.json',dict(status='PASS',identity=identity,metrics=adapter.metrics(),
             initial_model_hash=initial,final_model_hash=tree_hash(agent.model.state_dict()),
             initial_fixed_hash=fixed,final_fixed_hash=tree_hash(adapter.fixed_state()),auxiliary_hash=aux,
@@ -325,6 +359,7 @@ def run_one(a,c,out,cond,method,schedule,seed):
     finally:
         if env_log:env_log.close()
         if update_log:update_log.close()
+        if monitor_log:monitor_log.close()
         env.close()
 
 
@@ -400,10 +435,19 @@ def main():
     p.add_argument('--snapshot-budgets',nargs='+',type=int)
     p.add_argument('--training-protocol',type=Path,
                    help='Versioned common instrumentation and snapshot protocol for new runs')
+    p.add_argument('--prediction-monitor-config',type=Path)
+    p.add_argument('--nominal-bank-dir',type=Path)
+    p.add_argument('--shifted-bank-dir',type=Path)
     a=p.parse_args()
+    if any((a.prediction_monitor_config,a.nominal_bank_dir,a.shifted_bank_dir)) and not all((
+            a.prediction_monitor_config,a.nominal_bank_dir,a.shifted_bank_dir,a.training_protocol)):
+        p.error('Prediction monitoring requires config, both bank directories and training protocol')
     if a.synthetic and a.command=='run':p.error('Synthetic is restricted to smoke')
     if a.resume and a.command!='run':p.error('--resume is supported only for run')
     c=configuration(a)
+    if a.command=='run' and not a.dry_run and c.get('training_monitor_required') and not all((
+            a.training_protocol,a.prediction_monitor_config,a.nominal_bank_dir,a.shifted_bank_dir)):
+        p.error('Eight-method training requires common protocol and nominal/shifted prediction monitor')
     if a.predictor_strategy is not None:c['predictor_update_strategy']=a.predictor_strategy
     if a.sam_radius is not None:c['sam_radius']=a.sam_radius
     if a.snapshot_budgets is not None:c['snapshot_budgets']=a.snapshot_budgets

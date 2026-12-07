@@ -9,7 +9,8 @@ import torch
 
 
 def latent_horizon_mse(model, observations: torch.Tensor, actions: torch.Tensor,
-                       starts: Iterable[int], horizons: Iterable[int]) -> list[dict]:
+                       starts: Iterable[int], horizons: Iterable[int],
+                       encoded_observations: torch.Tensor | None = None) -> list[dict]:
     """Compare autoregressive predictions to encoded real successors."""
     if observations.ndim != 2 or actions.ndim != 2 or observations.shape[0] != actions.shape[0] + 1:
         raise ValueError("Expected observations [T+1,D] and actions [T,A]")
@@ -20,14 +21,21 @@ def latent_horizon_mse(model, observations: torch.Tensor, actions: torch.Tensor,
     if any(type(start) is not int or start < 0 or start + requested[-1] > len(actions)
            for start in positions):
         raise ValueError("Prediction horizon exceeds a bank trajectory")
+    if encoded_observations is not None and (encoded_observations.ndim != 2 or
+            encoded_observations.shape[0] != observations.shape[0] or
+            encoded_observations.device != observations.device):
+        raise ValueError("Encoded bank observations must match observations on the same device")
     records = []
     with torch.no_grad():
         for start in positions:
-            latent = model.encode(observations[start:start + 1], None)
+            latent = (model.encode(observations[start:start + 1], None)
+                      if encoded_observations is None else encoded_observations[start:start + 1].clone())
             for horizon in range(1, requested[-1] + 1):
                 latent = model.next(latent, actions[start + horizon - 1:start + horizon], None)
                 if horizon in requested:
-                    target = model.encode(observations[start + horizon:start + horizon + 1], None)
+                    target = (model.encode(observations[start + horizon:start + horizon + 1], None)
+                              if encoded_observations is None else
+                              encoded_observations[start + horizon:start + horizon + 1])
                     mse = float((latent - target).square().mean())
                     if not math.isfinite(mse):
                         raise ValueError("Nonfinite latent prediction error")

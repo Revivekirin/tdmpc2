@@ -92,6 +92,20 @@ def test_nominal_identity_uses_nominal_physics_without_shift():
     assert identity['schedule'] == 'nominal'
 
 
+@pytest.mark.parametrize('budget,suffix', [(3000, ''), (10000, '_10k')])
+def test_eight_method_training_configs_cover_requested_milestones(budget, suffix):
+    import run_dynamics_only_ttt as d1_runner
+    d1 = d1_runner.configuration(SimpleNamespace(config=ROOT/
+        f'experiments/nsgym/configs/eight_methods/d1{suffix}.json', command='run'))
+    assert d1['episodes_per_stream'] * d1['horizon'] == budget
+    assert d1['snapshot_budgets'][-1] == budget
+    for method in ('dh', 'dq1', 'dqh'):
+        configured, _ = runner.configuration(ROOT/
+            f'experiments/nsgym/configs/eight_methods/{method}{suffix}.json')
+        assert configured['transitions'] == budget
+        assert configured['snapshot_budgets'] == d1['snapshot_budgets']
+
+
 @pytest.mark.parametrize('strategy,radius,backward', [
     ('adam', 0., 1), ('sam_adam', .01, 2),
 ])

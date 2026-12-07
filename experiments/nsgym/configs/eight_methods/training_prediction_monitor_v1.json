@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "update_interval": 5,
+  "horizons": [1, 3, "dynamics_horizon"],
+  "monitor_trajectories_per_condition": 1,
+  "start_stride": 100,
+  "max_starts_per_trajectory": 10,
+  "full_evaluation_bank": "external_evaluation_only",
+  "metric": "latent_mse"
+}

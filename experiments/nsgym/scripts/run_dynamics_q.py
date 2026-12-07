@@ -188,6 +188,7 @@ def train_one(a, c, identity, out, budget):
     from training_support import tree_hash
     from research.dynamics_shift.runner import AdaptationRunner
     from research.dynamics_shift.training_protocol import TrainingProtocol, model_snapshot, normalize_update_record
+    from research.dynamics_shift.training_prediction import TrainingPredictionMonitor
     protocol = TrainingProtocol.load(Path(a.training_protocol)) if a.training_protocol else None
     started = time.perf_counter()
     agent, metadata = ttt.load_agent(argparse.Namespace(checkpoint=a.checkpoint, synthetic=False))
@@ -200,6 +201,20 @@ def train_one(a, c, identity, out, budget):
     auxiliary = deepcopy(ttt.aux_state(agent))
     adapter = DynamicsQAdapter(agent, c, identity,
         update_strategy=c.get('predictor_update_strategy', 'adam'), sam_radius=c.get('sam_radius', 0.))
+    monitor = (TrainingPredictionMonitor(agent.model,
+        nominal_bank=a.nominal_bank_dir, shifted_bank=a.shifted_bank_dir,
+        parameter=identity['parameter'], severity=identity['severity'],
+        adaptation_seed=identity['adaptation_seed'], method=identity['method'],
+        optimizer=adapter.update_strategy,
+        nominal_sha256=ttt.SHA, dynamics_horizon=(c.get('rollout_horizon', 1)
+            if c.get('dynamics_objective') == 'multi_step_imagined_dynamics_consistency' else 1),
+        settings=read(a.prediction_monitor_config)) if getattr(a, 'prediction_monitor_config', None) else None)
+    monitor_sources = ({str(path.resolve()): digest(path) for path in
+        (a.prediction_monitor_config,
+         ttt.ROOT/'tdmpc2/research/dynamics_shift/training_prediction.py',
+         ttt.ROOT/'tdmpc2/research/dynamics_shift/prediction_metrics.py',
+         ttt.ROOT/'tdmpc2/research/dynamics_shift/evaluation_bank.py')}
+        if monitor else {})
     if protocol:
         adapter.diagnostic_interval = protocol.diagnostic_interval
     if identity['schedule'] == 'nominal' and identity['severity'] != 1.:
@@ -223,10 +238,28 @@ def train_one(a, c, identity, out, budget):
         training_protocol=protocol.settings if protocol else None,
         training_protocol_sha256=digest(Path(a.training_protocol)) if protocol else None,
         training_protocol_code_sha256=digest(ttt.ROOT/'tdmpc2/research/dynamics_shift/training_protocol.py')
-            if protocol else None))
+            if protocol else None,
+        prediction_monitor=monitor.bank_sources if monitor else None,
+        prediction_monitor_settings=read(a.prediction_monitor_config) if monitor else None,
+        prediction_monitor_source_hashes=monitor_sources))
     episodes = []
     episode_return = 0.
     update_log = None
+    monitor_log = None
+    monitored = set()
+
+    def record_prediction(trigger):
+        if monitor is None:
+            return
+        key = (adapter.transitions, adapter.dynamics_steps)
+        if key in monitored:
+            return
+        for row in monitor.evaluate(environment_step=adapter.transitions,
+                optimizer_step=adapter.dynamics_steps, q_optimizer_step=adapter.q_steps,
+                trigger=trigger):
+            monitor_log.write(json.dumps(row, allow_nan=False)+'\n')
+        monitor_log.flush()
+        monitored.add(key)
 
     def action(o, t, _ep):
         return agent.act(torch.as_tensor(o, dtype=torch.float32), t0=t == 0, eval_mode=True).numpy()
@@ -244,9 +277,11 @@ def train_one(a, c, identity, out, budget):
     runner = AdaptationRunner(env, action, observe, horizon=c['horizon'],
                               initial_seed=identity['adaptation_seed'], on_reset=reset)
     try:
+        monitor_log = (out/'training_prediction.jsonl').open('x') if monitor else None
         if 0 in milestones:
             save_online_snapshot(out, agent, adapter, c, identity, metadata,
                 initial_model_hash, tree_hash(auxiliary), env.readback(), env.nominal_value)
+        record_prediction('initial')
         with (out/'training.jsonl').open('x') as log:
             update_log = (out/'optimizer_updates.jsonl').open('x') if protocol else None
             if protocol:
@@ -268,6 +303,8 @@ def train_one(a, c, identity, out, budget):
                                 environment_step=adapter.transitions,
                                 dynamics_optimizer_step=adapter.dynamics_steps,
                                 q_optimizer_step=adapter.q_steps,bytes=size))+'\n')
+                    if monitor and adapter.dynamics_steps % monitor.update_interval == 0:
+                        record_prediction('optimizer_interval')
                 adapter.update_hook = on_update
             def record_step(event, metrics):
                 nonlocal episode_return
@@ -298,7 +335,9 @@ def train_one(a, c, identity, out, budget):
                 if step+1 in milestones:
                     save_online_snapshot(out, agent, adapter, c, identity, metadata,
                         initial_model_hash, tree_hash(auxiliary), env.readback(), env.nominal_value)
+                    record_prediction('environment_milestone')
             runner.run(budget,record_step,close_env=False)
+        record_prediction('final')
         count = expected_updates(budget)
         assert adapter.dynamics_steps == count
         assert (adapter.q_steps == adapter.target_steps == count if adapter.train_q
@@ -314,8 +353,13 @@ def train_one(a, c, identity, out, budget):
         assert digest(Path(a.checkpoint)/'optimizers.pt') == metadata['optimizer_sha256']
         if protocol and sources() != initial_sources:
             raise RuntimeError('Source files changed during training')
+        if monitor and any(digest(Path(path)) != expected for path, expected in monitor_sources.items()):
+            raise RuntimeError('Prediction monitor source changed during training')
         table(out/'parameter_invariance.csv', invariance)
         table(out/'online_episodes.csv', episodes)
+        if monitor:
+            table(out/'training_prediction.csv', [json.loads(line) for line in
+                (out/'training_prediction.jsonl').read_text().splitlines()])
         write(out/'completion.json', dict(status='PASS', identity=identity, transitions=budget,
             dynamics_steps=count, q_steps=adapter.q_steps,
             total_optimizer_steps=count+adapter.q_steps, target_steps=adapter.target_steps,
@@ -328,6 +372,8 @@ def train_one(a, c, identity, out, budget):
     finally:
         if update_log:
             update_log.close()
+        if monitor_log:
+            monitor_log.close()
         env.close()
 
 
@@ -431,8 +477,18 @@ def main():
     p.add_argument('--snapshot-budgets', nargs='+', type=int)
     p.add_argument('--training-protocol', type=Path,
                    help='Versioned common instrumentation and snapshot protocol for new runs')
+    p.add_argument('--prediction-monitor-config', type=Path)
+    p.add_argument('--nominal-bank-dir', type=Path)
+    p.add_argument('--shifted-bank-dir', type=Path)
     a = p.parse_args()
+    if any((a.prediction_monitor_config, a.nominal_bank_dir, a.shifted_bank_dir)) and not all((
+            a.prediction_monitor_config, a.nominal_bank_dir, a.shifted_bank_dir, a.training_protocol)):
+        p.error('Prediction monitoring requires config, both bank directories and training protocol')
     c, _ = configuration(a.config)
+    if a.command == 'run' and c.get('training_monitor_required') and not all((
+            a.training_protocol, a.prediction_monitor_config,
+            a.nominal_bank_dir, a.shifted_bank_dir)):
+        p.error('Eight-method training requires common protocol and nominal/shifted prediction monitor')
     if a.predictor_strategy is not None: c['predictor_update_strategy'] = a.predictor_strategy
     if a.sam_radius is not None: c['sam_radius'] = a.sam_radius
     if a.environment_mode is not None: c['environment_mode'] = a.environment_mode
