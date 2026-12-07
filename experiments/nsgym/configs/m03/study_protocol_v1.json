@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "initialization": "nominal_750k",
+  "conditions": [
+    {"parameter": "torso_mass", "severity": 1.5},
+    {"parameter": "bthigh_damping", "severity": 0.5}
+  ],
+  "adaptation_seeds": [42000001, 42000002, 42000003],
+  "heldout_evaluation_seeds": [43000001, 43000002, 43000003, 43000004, 43000005, 43000006, 43000007, 43000008, 43000009, 43000010, 43000011, 43000012, 43000013, 43000014, 43000015, 43000016, 43000017, 43000018, 43000019, 43000020],
+  "environment_budget": 10000,
+  "environment_milestones": [0, 3000, 5000, 7500, 10000],
+  "online_update_intervals": [25, 10, 5],
+  "fixed_replay_optimizer_milestones": [0, 118, 294, 398, 588],
+  "fixed_replay_source": "historical_D1_Adam_shifted_online_3000_step_trajectory",
+  "extension_rule": {
+    "comparison": "paired_7500_to_10000_shifted_control_return_by_adaptation_seed",
+    "trigger": "at_least_2_of_3_seed_gains_positive_and_median_gain_exceeds_0.05_times_median_absolute_7500_return",
+    "paired_extension": "extend_both_Adam_and_SAM_with_the_same_method_objective_and_condition_to_20000_environment_steps",
+    "evidence_required": "all_three_seeds_and_the_same_20_heldout_evaluation_seeds_at_both_milestones"
+  },
+  "budget_choice_rule": "Among measured budgets, choose the smallest budget within 5 percent of the maximum shifted return for each paired method and condition, provided nominal return does not fall more than 5 percent relative to its 3000-step value; report when no budget satisfies this rule.",
+  "interpretation": "Online interval changes both sampled experience and optimizer updates; fixed replay holds experience and sampling order fixed. Compare these effects separately."
+}

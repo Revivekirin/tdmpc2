@@ -40,7 +40,9 @@ def main() -> int:
     def optimizer_rows(rows, field):
         result = []
         for item in rows:
-            counter = optimizer.get((item["method"], item["environment_steps"]), {}).get(field)
+            counter = item.get("optimizer_steps") if field == "dynamics_optimizer_steps" else None
+            if counter in (None, ""):
+                counter = optimizer.get((item["method"], item["environment_steps"]), {}).get(field)
             if counter not in (None, ""):
                 result.append(dict(item, **{field: counter}))
         return result
@@ -52,7 +54,7 @@ def main() -> int:
                 row["comparison_group"] + " / " + row["evaluation_environment"]))
                     for row in csv.DictReader(stream)]
         render_control_summary(rows, args.output_dir)
-        if optimizer:
+        if optimizer or any(row.get("optimizer_steps") not in (None, "") for row in rows):
             for field, stem, label in (("dynamics_optimizer_steps", "dynamics-optimizer-", "Dynamics optimizer steps"),
                                        ("joint_optimizer_steps", "joint-optimizer-", "Joint optimizer steps")):
                 mapped = optimizer_rows(rows, field)
@@ -69,7 +71,7 @@ def main() -> int:
         render_control_summary(rows, args.output_dir, title="Measured latent prediction error",
                                y_label="Mean latent MSE", stem_prefix="prediction-",
                                y_min_zero=True)
-        if optimizer:
+        if optimizer or any(row.get("optimizer_steps") not in (None, "") for row in rows):
             for field, stem, label in (("dynamics_optimizer_steps", "dynamics-optimizer-prediction-", "Dynamics optimizer steps"),
                                        ("joint_optimizer_steps", "joint-optimizer-prediction-", "Joint optimizer steps")):
                 mapped = optimizer_rows(rows, field)

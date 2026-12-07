@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "source_transitions": 3000,
+  "optimizer_milestones": [0, 118, 294, 398, 588],
+  "source_policy": "historical_D1_Adam_online_adaptation_trajectory",
+  "sampling": "same_ordered_replay_and_Python_random_seed_for_Adam_and_SAM",
+  "environment_interactions_during_optimization": 0,
+  "evaluation_bank_must_be_disjoint": true
+}

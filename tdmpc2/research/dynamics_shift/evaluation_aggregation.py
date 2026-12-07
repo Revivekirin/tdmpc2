@@ -63,7 +63,7 @@ def summarize_control(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]
     episodes: dict[tuple[Any, ...], list[float]] = defaultdict(list)
     for row in records:
         key = (row["comparison_group"], row["method"], row["shift_parameter"], row["shift_value"],
-               row["environment_steps"], row["evaluation_environment"],
+               row["environment_steps"], row.get("optimizer_steps"), row["evaluation_environment"],
                row["adaptation_seed"])
         value = float(row["episode_return"])
         if not math.isfinite(value):
@@ -77,6 +77,7 @@ def summarize_control(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]
         values = [value for _, value, _ in seeds]
         result.append(dict(zip(
             ("comparison_group", "method", "shift_parameter", "shift_value", "environment_steps",
+             "optimizer_steps",
              "evaluation_environment"), key),
             adaptation_seed_count=len(seeds), evaluation_episode_count=sum(x[2] for x in seeds),
             mean_return=mean(values), adaptation_seed_sd=stdev(values) if len(values) > 1 else None,
@@ -88,10 +89,10 @@ def paired_method_differences(records: Iterable[dict[str, Any]],
                               first: str, second: str) -> list[dict[str, Any]]:
     """Pair only exactly matched condition, adaptation seed, budget and evaluation seed."""
     keys = ("comparison_group", "shift_parameter", "shift_value", "adaptation_seed",
-            "environment_steps", "evaluation_environment", "evaluation_seed")
+            "environment_steps", "optimizer_steps", "evaluation_environment", "evaluation_seed")
     indexed = {}
     for row in records:
-        key = (row["method"],) + tuple(row[field] for field in keys)
+        key = (row["method"],) + tuple(row.get(field) for field in keys)
         if key in indexed:
             raise ValueError("Duplicate paired identity; split cohorts before comparing")
         indexed[key] = float(row["episode_return"])
@@ -112,7 +113,7 @@ def summarize_prediction(records: Iterable[dict[str, Any]]) -> list[dict[str, An
     samples: dict[tuple[Any, ...], list[float]] = defaultdict(list)
     for row in records:
         key = (row["comparison_group"], row["method"], row["shift_parameter"], row["shift_value"],
-               row["environment_steps"], row["bank_condition"],
+               row["environment_steps"], row.get("optimizer_steps"), row["bank_condition"],
                row["horizon"], row["adaptation_seed"])
         value = float(row["latent_mse"])
         if not math.isfinite(value):
@@ -122,7 +123,7 @@ def summarize_prediction(records: Iterable[dict[str, Any]]) -> list[dict[str, An
     for key, values in samples.items():
         groups[key[:-1]].append(mean(values))
     return [dict(zip(("comparison_group", "method", "shift_parameter", "shift_value",
-                      "environment_steps", "bank_condition", "horizon"), key),
+                      "environment_steps", "optimizer_steps", "bank_condition", "horizon"), key),
                  adaptation_seed_count=len(values), mean_latent_mse=mean(values),
                  adaptation_seed_sd=stdev(values) if len(values) > 1 else None)
             for key, values in sorted(groups.items(), key=str)]

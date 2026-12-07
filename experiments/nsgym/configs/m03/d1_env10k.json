@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "methods": ["decision"],
+  "schedules": ["fixed"],
+  "horizon": 1000,
+  "episodes_per_stream": 10,
+  "snapshot_budgets": [0, 3000, 5000, 7500, 10000],
+  "onset": 250,
+  "lr": 0.0001,
+  "batch_size": 64,
+  "warmup": 64,
+  "capacity": 10000,
+  "grad_clip": 10.0,
+  "consistency_coef": 1.0,
+  "update_every_decisions": 25,
+  "updates_per_episode": 40,
+  "adaptation_stream_split": "validation",
+  "heldout_split": "evaluation",
+  "fixed_data_split": "evaluation",
+  "seed_mapping": "Reuse the three existing validation adaptation seeds; held-out evaluation seeds stay disjoint.",
+  "persistence": "Predictor, Adam, replay and decision counter persist for 10 episodes within each seed. New run starts from nominal 750k.",
+  "snapshot_semantics": "After observed transition and due update; evaluation-only; no exact environment/planner resume."
+}

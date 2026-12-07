@@ -131,6 +131,21 @@ def _method(identity: dict[str, Any], config: dict[str, Any]) -> str | None:
     return "dynamics_only_" + str(raw) if raw in ("decision", "episode") else str(raw)
 
 
+def _snapshot_steps(path: Path) -> tuple[int | None, int | None]:
+    """Read exact counters saved in an adaptation snapshot; never infer from budget."""
+    try:
+        import torch
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(payload, dict):
+            return None, None
+        dynamics = payload.get("predictor_optimizer_steps")
+        q = payload.get("critic_optimizer_steps")
+        return (dynamics if type(dynamics) is int else None,
+                q if type(q) is int else None)
+    except Exception:
+        return None, None
+
+
 @lru_cache(maxsize=4)
 def _reference_state(path: str, size: int, mtime_ns: int):
     import torch
@@ -288,6 +303,7 @@ def audit(root: Path, *, validate_load: bool = False,
                 expect_identical=budget == 0 and path.name != "model.pt")
         problems.extend(load_issues)
         method = _method(identity, config)
+        snapshot_dynamics, snapshot_q = _snapshot_steps(path) if filename_budget else (None, None)
         shift = identity.get("parameter")
         source = _value(manifest.get("source_revision"), metadata.get("provenance", {}).get("git_sha"))
         record = dict.fromkeys(FIELDS)
@@ -319,10 +335,12 @@ def audit(root: Path, *, validate_load: bool = False,
             shift_parameter=shift, shift_value=identity.get("severity"),
             adaptation_seed=identity.get("adaptation_seed"), environment_steps=budget,
             dynamics_optimizer_steps=_value(
+                snapshot_dynamics,
                 completion.get("dynamics_steps") if final_snapshot else None,
                 metrics.get("gradient_update_steps") if final_snapshot else None,
                 metadata.get("optimizer_updates") if path.name == "model.pt" else None),
-            q_optimizer_steps=completion.get("q_steps") if final_snapshot else None,
+            q_optimizer_steps=_value(snapshot_q,
+                                     completion.get("q_steps") if final_snapshot else None),
             backward_count=_value(completion.get("backward_count"),
                                   completion.get("optimizer_step_calls")) if final_snapshot else None,
             batch_size=config.get("batch_size"), update_interval=config.get("update_every_decisions"),

@@ -1,0 +1,15 @@
+{
+  "protocol_version": 1,
+  "selection": {},
+  "prediction": {"horizons": [1, 3], "start_stride": 100},
+  "evaluation": {
+    "evaluation_seeds": [43000001, 43000002, 43000003, 43000004, 43000005, 43000006, 43000007, 43000008, 43000009, 43000010, 43000011, 43000012, 43000013, 43000014, 43000015, 43000016, 43000017, 43000018, 43000019, 43000020],
+    "episode_horizon": 1000,
+    "discount": 0.995,
+    "deterministic": true,
+    "conditions": [
+      {"mode": "nominal", "task": "nsgym-halfcheetah"},
+      {"mode": "fixed", "task": "nsgym-halfcheetah", "parameter": "bthigh_damping", "severity": 0.5}
+    ]
+  }
+}

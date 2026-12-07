@@ -36,7 +36,7 @@ def configuration(path=DEFAULT):
     reference = ttt.configuration(argparse.Namespace(config=ttt.DEFAULT, command='run'))
     c.update(onset=reference['onset'], conditions=reference['conditions'], adaptation_seeds=reference['adaptation_seeds'],
              evaluation_seeds=reference['evaluation_seeds'])
-    assert c['method'] == 'dynamics_q_118' and type(c['transitions']) is int and c['transitions'] > 0 and c['horizon'] == 1000
+    assert c['method'] in ('dynamics_q_118', 'dynamics_q_398') and type(c['transitions']) is int and c['transitions'] > 0 and c['horizon'] == 1000
     assert (c['batch_size'], c['warmup'], c['update_every']) == (64, 64, 25)
     assert c['capacity'] >= max(c['batch_size'], c['warmup']) and c['collection_eval_mode'] is True
     assert c['adaptation_seeds'] == [42000001, 42000002, 42000003]

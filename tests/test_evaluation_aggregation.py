@@ -60,6 +60,19 @@ class AggregationTests(unittest.TestCase):
         self.assertEqual(summary["adaptation_seed_count"], 2)
         self.assertEqual(summary["mean_latent_mse"], 3.5)
 
+    def test_fixed_replay_optimizer_milestones_remain_distinct(self):
+        base = dict(comparison_group="fixed-replay", method="D1-Adam",
+                    shift_parameter="torso_mass", shift_value=1.5,
+                    adaptation_seed=1, environment_steps=3000,
+                    evaluation_environment="fixed", evaluation_seed=10)
+        control = [dict(base, optimizer_steps=step, episode_return=value)
+                   for step, value in ((118, 100), (294, 200))]
+        self.assertEqual(len(summarize_control(control)), 2)
+        prediction = [dict(base, optimizer_steps=step, bank_condition="fixed",
+                           horizon=3, latent_mse=value)
+                      for step, value in ((118, 0.2), (294, 0.1))]
+        self.assertEqual(len(summarize_prediction(prediction)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

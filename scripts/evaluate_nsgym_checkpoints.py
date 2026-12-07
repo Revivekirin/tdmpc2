@@ -62,6 +62,10 @@ def main() -> int:
                         help="Reuse exact PASS control/prediction jobs from an existing evaluation.")
     parser.add_argument("--catalog-label", action="append",
                         help="With --catalog, select only these cohort labels; repeat as needed.")
+    parser.add_argument("--run-method-label", action="store_true",
+                        help="For M03 paths, label each method by the second run-id segment.")
+    parser.add_argument("--comparison-group",
+                        help="Shared comparison group for the selected experiment and condition.")
     parser.add_argument("--final-only", action="store_true",
                         help="With --catalog, select the largest saved budget in each cohort label.")
     parser.add_argument("--run-prefix", action="append",
@@ -116,8 +120,15 @@ def main() -> int:
     if args.resume and not args.output_dir.is_dir():
         parser.error("--resume requires an existing output directory")
     inventory = load_inventory(args.inventory)
+    if args.run_method_label:
+        for row in inventory:
+            segments = str(row.get("run_id", "")).split("/")
+            if len(segments) > 1:
+                row["catalog_label"] = segments[1]
     protocol = load_protocol(args.config)
     protocol.setdefault("selection", {})
+    if args.comparison_group:
+        protocol["selection"]["comparison_group"] = args.comparison_group
     for argument, field in (("run_prefix", "run_prefixes"), ("method", "methods"),
                             ("adaptation_seed", "adaptation_seeds"),
                             ("snapshot_budget", "snapshot_budgets")):
@@ -305,6 +316,7 @@ def main() -> int:
                             shift_value=source["shift_value"],
                             adaptation_seed=source["adaptation_seed"],
                             environment_steps=source["environment_steps"],
+                            optimizer_steps=source.get("dynamics_optimizer_steps"),
                             evaluation_environment=json.dumps(job["environment"], sort_keys=True),
                             evaluation_seed=result["evaluation_seed"],
                             episode_return=result["episode_return"],
@@ -336,6 +348,7 @@ def main() -> int:
                                     shift_parameter=source["shift_parameter"],
                                     shift_value=source["shift_value"],
                                     environment_steps=source["environment_steps"],
+                                    optimizer_steps=source.get("dynamics_optimizer_steps"),
                                     bank_sha256=job["bank_sha256"], bank_seed=job["evaluation_seed"],
                                     bank_condition=json.dumps(job["environment"], sort_keys=True),
                                     **item) for item in payload["metrics"])
