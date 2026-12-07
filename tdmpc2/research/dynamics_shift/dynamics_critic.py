@@ -33,6 +33,9 @@ class DynamicsCriticAdaptation:
         objective_config = DynamicsObjectiveConfig.from_mapping(config)
         multi_step = objective_config.dynamics_objective == "multi_step_imagined_dynamics_consistency"
         imagined_critic = objective_config.critic_objective == "imagined_multi_position_critic"
+        self.train_q = not config.get('freeze_q', False)
+        if not self.train_q and (not multi_step or imagined_critic):
+            raise ValueError('Frozen Q is supported only for multi-step dynamics consistency')
         if (multi_step or imagined_critic) and objectives is not None:
             raise ValueError("Custom objective overrides are unsupported with sequence objectives")
         if (multi_step or imagined_critic) and objective_config.rollout_horizon > config['horizon']:
@@ -51,7 +54,7 @@ class DynamicsCriticAdaptation:
         self.device = next(self.model.parameters()).device
         self.model.requires_grad_(False)
         self.model._dynamics.requires_grad_(True)
-        self.model._Qs.requires_grad_(True)
+        self.model._Qs.requires_grad_(self.train_q)
         self.model.eval()
         self.dynamics_params = list(self.model._dynamics.parameters())
         self.q_params = list(self.model._Qs.parameters())
@@ -66,8 +69,9 @@ class DynamicsCriticAdaptation:
         self.update_seconds = 0.
         self.evaluating = False
         self.initial_model = deepcopy(self.model.state_dict())
-        self.audit = ParameterInvarianceAudit(
-            self.model, ('_dynamics.', '_Qs.', '_detach_Qs_params.', '_target_Qs_params.'))
+        self.audit = ParameterInvarianceAudit(self.model,
+            ('_dynamics.', '_Qs.', '_detach_Qs_params.', '_target_Qs_params.') if self.train_q
+            else ('_dynamics.',))
         self.initial_fixed = self.audit.initial_fixed
         self.last_metrics = {}
         self.update_hook = None
@@ -227,6 +231,8 @@ class DynamicsCriticAdaptation:
         return dyn, q, logits, target, predictor_loss
 
     def update(self):
+        if not self.train_q:
+            return self._update_frozen_q()
         if self.evaluating:
             raise RuntimeError('Held-out evaluation cannot update')
         assert self.transitions % self.config['update_every'] == 0
@@ -405,6 +411,89 @@ class DynamicsCriticAdaptation:
                 sam_gradient_cosine=trace.raw_sam_gradient_cosine,
                 sam_restoration_status=trace.restoration_status,
                 diagnostic=diagnostic))
+        return metrics
+
+    def _update_frozen_q(self):
+        """Use the existing D objective and predictor Adam/SAM, leaving all Q state frozen."""
+        if self.evaluating:
+            raise RuntimeError('Held-out evaluation cannot update')
+        assert self.transitions % self.config['update_every'] == 0
+        expected = self.schedule.expected_updates(self.transitions)
+        assert self.dynamics_steps == expected - 1 - self.sequence_skips
+        assert self.q_steps == self.target_steps == 0
+        batch = self.replay.sample(self.rng, self.config['batch_size'])
+        horizon = self.objective_config.rollout_horizon
+        sequences = ([(row,) for row in batch] if horizon == 1 else
+                     self.replay.sample_sequences(self.rng, self.config['batch_size'], horizon))
+        self.last_sample_steps = [row['global_step'] for row in batch]
+        self.last_sequence_steps = [[row['global_step'] for row in window] for window in sequences]
+        initial, actions, targets, valid = self._sequence_tensors(sequences)
+        def dynamics_loss():
+            return self.objectives.dynamics(self.model, initial, actions, targets, valid)
+        instrumented = self.update_hook is not None
+        horizon_losses = None
+        if instrumented:
+            with torch.no_grad():
+                latent = initial
+                horizon_losses = []
+                for position in range(horizon):
+                    latent = self.model.next(latent, actions[position], None)
+                    horizon_losses.append(float((latent-targets[position]).square().mean()))
+        forward_counter = ForwardCounter(self.model).start() if instrumented else None
+        try:
+            trace = predictor_step(self.dynamics_params, self.dynamics_optimizer, dynamics_loss,
+                strategy=self.update_strategy, sam_radius=self.sam_radius,
+                consistency_coef=self.config['consistency_coef'],
+                clip_norm=self.config['dynamics_grad_clip'],
+                synchronize_timing=instrumented)
+        finally:
+            if forward_counter is not None:
+                forward_counter.stop()
+        self.dynamics_optimizer.zero_grad(set_to_none=True)
+        self.dynamics_steps += 1
+        self.sampled_real_transitions += len(batch)
+        self.sampled_sequence_windows += len(sequences)
+        self.sampled_sequence_transitions += len(sequences) * horizon
+        self.supervised_dynamics_positions += len(sequences) * horizon
+        self.assert_fixed()
+        metrics = dict(dynamics_loss=trace.loss, q_loss=None,
+                       dynamics_gradient_norm=trace.raw_gradient_norm,
+                       q_gradient_norm=None)
+        if instrumented:
+            self.update_hook(dict(environment_step=self.transitions,
+                dynamics_optimizer_step=self.dynamics_steps, q_optimizer_step=0,
+                dynamics_loss=trace.loss, dynamics_horizon_losses=horizon_losses,
+                q_loss=None, q_position_losses=None,
+                objective_coefficients=dict(dynamics=self.config['consistency_coef'], q=0.),
+                loss_component_definition='D_multi_step_weighted_prediction; Q_frozen',
+                dynamics_raw_gradient_norm=trace.raw_gradient_norm,
+                dynamics_postclip_gradient_norm=trace.clipped_gradient_norm,
+                dynamics_parameter_update_norm=trace.displacement_norm,
+                dynamics_parameter_norm=trace.parameter_norm,
+                dynamics_displacement_from_initial=float(torch.sqrt(sum(
+                    (parameter-self.initial_model[name]).square().sum()
+                    for name, parameter in self.model.state_dict().items()
+                    if name.startswith('_dynamics.') and parameter.is_floating_point()))),
+                q_raw_gradient_norm=None, q_postclip_gradient_norm=None,
+                q_parameter_update_norm=None, q_parameter_norm=None,
+                q_displacement_from_initial=0.,
+                dynamics_learning_rate=self.dynamics_optimizer.param_groups[0]['lr'],
+                q_learning_rate=None, sampled_batch_steps=list(self.last_sample_steps),
+                sampled_sequence_steps=list(self.last_sequence_steps),
+                valid_real_transitions=len(batch), valid_sequence_transitions=len(sequences)*horizon,
+                forward_count=sum(forward_counter.counts.values()),
+                forward_components=forward_counter.counts,
+                forward_count_scope='top_level_component_module_calls',
+                predictor_loss_closure_calls=2 if self.update_strategy == 'sam_adam' and self.sam_radius > 0 else 1,
+                backward_count=2 if self.update_strategy == 'sam_adam' and self.sam_radius > 0 else 1,
+                optimizer_runtime_seconds=trace.wall_time, q_optimizer_runtime_seconds=None,
+                sam_radius=self.sam_radius, sam_perturbation_norm=trace.epsilon_norm,
+                sam_base_loss=trace.loss, sam_perturbed_loss=trace.perturbed_loss,
+                sam_raw_gradient_norm=trace.raw_gradient_norm,
+                sam_gradient_norm=trace.sam_gradient_norm,
+                sam_gradient_cosine=trace.raw_sam_gradient_cosine,
+                sam_restoration_status=trace.restoration_status,
+                diagnostic=None))
         return metrics
 
     @staticmethod

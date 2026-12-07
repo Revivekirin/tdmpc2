@@ -36,12 +36,30 @@ def configuration(path=DEFAULT):
     reference = ttt.configuration(argparse.Namespace(config=ttt.DEFAULT, command='run'))
     c.update(onset=reference['onset'], conditions=reference['conditions'], adaptation_seeds=reference['adaptation_seeds'],
              evaluation_seeds=reference['evaluation_seeds'])
-    assert c['method'] in ('dynamics_q_118', 'dynamics_q_398') and type(c['transitions']) is int and c['transitions'] > 0 and c['horizon'] == 1000
+    assert c['method'] in ('dynamics_q_118', 'dynamics_q_398', 'dh', 'dq1', 'dqh') and type(c['transitions']) is int and c['transitions'] > 0 and c['horizon'] == 1000
     assert (c['batch_size'], c['warmup'], c['update_every']) == (64, 64, 25)
     assert c['capacity'] >= max(c['batch_size'], c['warmup']) and c['collection_eval_mode'] is True
     assert c['adaptation_seeds'] == [42000001, 42000002, 42000003]
     assert c['evaluation_seeds'] == list(range(43000001, 43000021))
     assert len(c['conditions']) == 12
+    if c.get('environment_mode', 'fixed') not in ('fixed', 'nominal'):
+        raise ValueError('Unsupported environment mode')
+    if c.get('freeze_q', False) and c['method'] != 'dh':
+        raise ValueError('Only DH can freeze Q')
+    research_methods = {
+        'dh': ('multi_step_imagined_dynamics_consistency', 'replay_encoded_critic', True),
+        'dq1': ('one_step_dynamics_consistency', 'imagined_multi_position_critic', False),
+        'dqh': ('multi_step_imagined_dynamics_consistency', 'imagined_multi_position_critic', False),
+    }
+    if c['method'] in research_methods:
+        dynamics, critic, frozen = research_methods[c['method']]
+        if (c.get('dynamics_objective'), c.get('critic_objective'), c.get('freeze_q')) != (dynamics, critic, frozen):
+            raise ValueError('Method objective/Q-freeze contract mismatch')
+        if (c.get('rollout_horizon'), c.get('temporal_discount'), c.get('normalization_mode')) != (3, .5, 'horizon'):
+            raise ValueError('Eight-method comparison requires the existing B/D horizon and weighting')
+        expected_input = 'none_q_frozen' if frozen else 'detached_imagined_latent_per_position'
+        if c.get('q_gradient_input') != expected_input:
+            raise ValueError('Method Q gradient input differs from the existing B/D definition')
     for k in ('dynamics_lr', 'q_lr', 'eps', 'consistency_coef', 'value_coef', 'dynamics_grad_clip', 'q_grad_clip'):
         assert math.isfinite(c[k]) and c[k] > 0
     assert c['betas'] == [0.9, 0.999]
@@ -49,7 +67,8 @@ def configuration(path=DEFAULT):
 
 
 def identities(c):
-    return [dict(**condition, adaptation_seed=seed, method=c['method'], schedule='fixed')
+    return [dict(**condition, adaptation_seed=seed, method=c['method'],
+                 schedule=c.get('environment_mode', 'fixed'))
             for condition in c['conditions'] for seed in c['adaptation_seeds']]
 
 
@@ -135,7 +154,8 @@ def save_online_snapshot(out, agent, adapter, c, identity, metadata, initial_mod
     """Evaluation-only snapshot after an observed transition and its due updates."""
     import torch
     from training_support import tree_hash
-    assert adapter.dynamics_steps == adapter.q_steps == adapter.target_steps
+    assert (adapter.q_steps == adapter.target_steps == adapter.dynamics_steps if adapter.train_q
+            else adapter.q_steps == adapter.target_steps == 0)
     assert adapter.dynamics_steps == adapter.schedule.expected_updates(adapter.transitions) - adapter.sequence_skips
     adapter.assert_fixed()
     state = adapter.state_dict()
@@ -182,7 +202,9 @@ def train_one(a, c, identity, out, budget):
         update_strategy=c.get('predictor_update_strategy', 'adam'), sam_radius=c.get('sam_radius', 0.))
     if protocol:
         adapter.diagnostic_interval = protocol.diagnostic_interval
-    env = ttt.environment(c, identity_condition(identity), 'fixed')
+    if identity['schedule'] == 'nominal' and identity['severity'] != 1.:
+        raise ValueError('Nominal environment requires severity=1.0')
+    env = ttt.environment(c, identity_condition(identity), identity['schedule'])
     milestones = [step for step in c.get('snapshot_budgets', [budget]) if step <= budget]
     if budget not in milestones:
         milestones.append(budget)
@@ -278,9 +300,12 @@ def train_one(a, c, identity, out, budget):
                         initial_model_hash, tree_hash(auxiliary), env.readback(), env.nominal_value)
             runner.run(budget,record_step,close_env=False)
         count = expected_updates(budget)
-        assert adapter.dynamics_steps == adapter.q_steps == adapter.target_steps == count
+        assert adapter.dynamics_steps == count
+        assert (adapter.q_steps == adapter.target_steps == count if adapter.train_q
+                else adapter.q_steps == adapter.target_steps == 0)
         invariance = adapter.parameter_audit()
-        assert all(row['changed'] == (row['component'] in ('dynamics', 'q', 'target_q')) for row in invariance)
+        mutable = ('dynamics', 'q', 'target_q') if adapter.train_q else ('dynamics',)
+        assert all(row['changed'] == (row['component'] in mutable) for row in invariance)
         assert equal_state(auxiliary, ttt.aux_state(agent)), 'Original optimizer/scale changed'
         assert all(torch.isfinite(p).all() for p in agent.model.parameters())
         path = out/f'snapshot-{budget:07d}.pt'
@@ -292,7 +317,8 @@ def train_one(a, c, identity, out, budget):
         table(out/'parameter_invariance.csv', invariance)
         table(out/'online_episodes.csv', episodes)
         write(out/'completion.json', dict(status='PASS', identity=identity, transitions=budget,
-            dynamics_steps=count, q_steps=count, total_optimizer_steps=count*2, target_steps=count,
+            dynamics_steps=count, q_steps=adapter.q_steps,
+            total_optimizer_steps=count+adapter.q_steps, target_steps=adapter.target_steps,
             snapshot_sha256=digest(path), initial_model_hash=initial_model_hash,
             final_model_hash=tree_hash(agent.model.state_dict()), fixed_hash=payload['fixed_hash'],
             snapshot_budgets=milestones,
@@ -401,6 +427,7 @@ def main():
     p.add_argument('--cpu-fixture', action='store_true')
     p.add_argument('--predictor-strategy', choices=['adam', 'sam_adam'])
     p.add_argument('--sam-radius', type=float)
+    p.add_argument('--environment-mode', choices=['fixed', 'nominal'])
     p.add_argument('--snapshot-budgets', nargs='+', type=int)
     p.add_argument('--training-protocol', type=Path,
                    help='Versioned common instrumentation and snapshot protocol for new runs')
@@ -408,6 +435,9 @@ def main():
     c, _ = configuration(a.config)
     if a.predictor_strategy is not None: c['predictor_update_strategy'] = a.predictor_strategy
     if a.sam_radius is not None: c['sam_radius'] = a.sam_radius
+    if a.environment_mode is not None: c['environment_mode'] = a.environment_mode
+    if c.get('environment_mode') == 'nominal' and (a.severity is None or a.severity != 1.):
+        p.error('Nominal environment requires --severity 1.0')
     if a.snapshot_budgets is not None: c['snapshot_budgets'] = a.snapshot_budgets
     if a.training_protocol and a.command == 'run':
         from research.dynamics_shift.training_protocol import TrainingProtocol, require_clean_revision

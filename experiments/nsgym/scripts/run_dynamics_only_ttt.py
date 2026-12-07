@@ -388,7 +388,7 @@ def main():
     p.add_argument('command',choices=['smoke','run'])
     p.add_argument('--config',default=str(DEFAULT));p.add_argument('--checkpoint',default=str(ROOT/'results/nsgym/nominal-server4-20261108-nohup-01/checkpoint-000750000'))
     p.add_argument('--output',required=True);p.add_argument('--method',choices=['all','frozen','decision','episode'],default='all')
-    p.add_argument('--schedule',choices=['fixed','abrupt'],default='fixed')
+    p.add_argument('--schedule',choices=['fixed','abrupt','nominal'],default='fixed')
     p.add_argument('--parameter',choices=['bthigh_damping','torso_mass'])
     p.add_argument('--severity',type=float)
     p.add_argument('--seed',type=int)
@@ -407,6 +407,8 @@ def main():
     if a.predictor_strategy is not None:c['predictor_update_strategy']=a.predictor_strategy
     if a.sam_radius is not None:c['sam_radius']=a.sam_radius
     if a.snapshot_budgets is not None:c['snapshot_budgets']=a.snapshot_budgets
+    if a.schedule == 'nominal' and (a.severity is None or a.severity != 1.):
+        p.error('Nominal environment requires --severity 1.0')
     if a.training_protocol and a.command=='run' and not a.dry_run:
         for root in (ROOT/'tdmpc2',ROOT/'tdmpc2/tdmpc2'):
             if (root/'research/dynamics_shift/training_protocol.py').is_file():
