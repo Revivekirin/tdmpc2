@@ -1,18 +1,13 @@
-"""Configuration, evaluation and checkpoint IO around unchanged TD-MPC2."""
-from copy import deepcopy
+"""Configuration and checkpoint IO around unchanged TD-MPC2."""
 import hashlib
 import json
 from pathlib import Path
-import random
-import time
 
-from research_utils import ROOT, metadata, write_json, digest, bootstrap
-import numpy as np
+from research_utils import ROOT, write_json, digest
 import torch
 from omegaconf import OmegaConf
 from common import MODEL_SIZE
 from common.parser import cfg_to_dataclass
-from common.seed import set_seed
 from envs.nsgym import make_env
 
 
@@ -82,92 +77,6 @@ def tree_hash(value):
 
 def learned_state(agent):
     return dict(model=agent.model.state_dict(),optim=agent.optim.state_dict(),pi_optim=agent.pi_optim.state_dict(),scale=agent.scale.state_dict())
-
-
-def evaluate(agent, config, seeds, scale=1., random_actions=False, fixed=False, zero_actions=False):
-    """Separate environment; independent seed per episode; preserve training RNG."""
-    if random_actions and zero_actions:raise ValueError('Choose one baseline action mode')
-    is_reacher=config['task']=='nsgym-reacher'
-    if is_reacher and (scale!=1. or fixed):
-        raise ValueError('Reacher evaluation currently supports nominal physics only')
-    rng_state=(random.getstate(),np.random.get_state(),torch.get_rng_state(),torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [])
-    before=tree_hash(learned_state(agent)) if agent is not None else None
-    records=[]; started=time.perf_counter()
-    was_training=agent.model.training if agent is not None else False
-    planning_state=agent._prev_mean.detach().clone() if agent is not None else None
-    try:
-        if agent is not None:agent.model.eval()
-        for seed in seeds:
-            set_seed(seed)
-            c=deepcopy(config);c['seed']=seed;c['nsgym']=dict(mode='fixed' if fixed or scale!=1 else 'nominal',mass_scale=float(scale),max_episode_steps=config['nsgym']['max_episode_steps'])
-            logs=[];cfg=cfg_to_dataclass(OmegaConf.create(c));env=make_env(cfg,recorder=logs.append)
-            try:
-                obs=env.reset(seed=seed);actions=[];vel=[];run=[];ctrl=[];rewards=[];terminated=False
-                is_pusher=config['task']=='nsgym-pusher'
-                goal_distances=[];near=[]
-                initial_goal_distance=(float(np.linalg.norm(obs.cpu().numpy()[-2:])) if is_reacher else
-                                       float(np.linalg.norm(obs.cpu().numpy()[-6:-3]-obs.cpu().numpy()[-3:])) if is_pusher else None)
-                rng=np.random.default_rng(seed)
-                with torch.no_grad():
-                    for t in range(cfg.episode_length):
-                        action=(torch.zeros(cfg.action_dim,dtype=torch.float32) if zero_actions else
-                                torch.tensor(rng.uniform(-1,1,cfg.action_dim),dtype=torch.float32) if random_actions else
-                                agent.act(obs,t0=t==0,eval_mode=True))
-                        obs,reward,done,info=env.step(action)
-                        if not torch.isfinite(obs).all() or not torch.isfinite(reward):raise ValueError('Non-finite evaluation rollout')
-                        actions.append(action.cpu().numpy());rewards.append(float(reward))
-                        if is_pusher:
-                            state=obs.cpu().numpy()
-                            goal_distances.append(float(np.linalg.norm(state[-6:-3]-state[-3:])))
-                            run.append(float(info['reward_dist']))
-                            near.append(float(info['reward_near']))
-                        elif is_reacher:
-                            goal_distances.append(float(np.linalg.norm(obs.cpu().numpy()[-2:])))
-                            run.append(float(info['reward_dist']))
-                        else:
-                            vel.append(float(info['x_velocity']));run.append(float(info['reward_run']))
-                        ctrl.append(float(info['reward_ctrl']))
-                        terminated=bool(info['terminated'])
-                        if done:break
-                if not is_reacher:
-                    mass_key='link_mass' if is_pusher else 'torso_mass'
-                    target=logs[0][mass_key]*scale
-                    assert all(abs(r[mass_key]-target)<1e-10 for r in logs if r['event']=='step')
-                a=np.array(actions)
-                record=dict(seed=int(seed),episode_return=sum(rewards),episode_length=len(rewards),reward_control=sum(ctrl),control_effort=float(np.square(a).sum()),
-                    action_abs_mean=float(np.abs(a).mean()),action_std=float(a.std()),
-                    action_change_rms=float(np.sqrt(np.mean(np.diff(a,axis=0)**2))) if len(a)>1 else 0.,
-                    terminated=terminated,truncated=bool(info['truncated']),random_actions=random_actions,
-                    zero_actions=zero_actions)
-                if not is_reacher:
-                    record.update(mass_scale=float(scale),mass_parameter='r_shoulder_pan_link_mass' if is_pusher else 'torso_mass',
-                        mass_value=float(logs[1][mass_key]),mass_readback_min=min(r[mass_key] for r in logs[1:]),
-                        mass_readback_max=max(r[mass_key] for r in logs[1:]),shift_transition=0 if fixed or scale!=1 else None)
-                if is_pusher:
-                    record.update(goal_distance_initial=initial_goal_distance,
-                                  goal_distance_final=goal_distances[-1],
-                                  goal_progress=initial_goal_distance-goal_distances[-1],
-                                  goal_distance_mean=float(np.mean(goal_distances)),
-                                  reward_dist=sum(run),reward_near=sum(near))
-                elif is_reacher:
-                    record.update(goal_distance_initial=initial_goal_distance,
-                                  goal_distance_final=goal_distances[-1],
-                                  goal_progress=initial_goal_distance-goal_distances[-1],
-                                  goal_distance_mean=float(np.mean(goal_distances)),
-                                  reward_dist=sum(run))
-                else:
-                    record.update(torso_mass=record['mass_value'],forward_velocity=float(np.mean(vel)),
-                                  velocity_std=float(np.std(vel)),reward_run=sum(run))
-                records.append(record)
-            finally:env.close()
-        if agent is not None:assert tree_hash(learned_state(agent))==before,'Learned/optimizer state changed during evaluation'
-    finally:
-        random.setstate(rng_state[0]);np.random.set_state(rng_state[1]);torch.set_rng_state(rng_state[2])
-        if rng_state[3]:torch.cuda.set_rng_state_all(rng_state[3])
-        if agent is not None:
-            agent.model.train(was_training)
-            agent._prev_mean.copy_(planning_state)
-    return records,time.perf_counter()-started
 
 
 def checkpoint(agent, cfg, directory, transitions, updates, provenance):

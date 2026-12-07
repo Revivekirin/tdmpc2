@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tdmpc2'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from envs.nsgym import Reacher
-from training_support import build, config_from_file, evaluate
+from training_support import build, config_from_file
 
 
 def test_nominal_matches_gymnasium_and_hides_change_metadata():
@@ -54,7 +54,7 @@ def test_nominal_only_and_episode_boundary():
         env.close()
 
 
-def test_training_factory_and_random_evaluation():
+def test_training_factory():
     config = config_from_file(Path('experiments/nsgym/configs/train_reacher_pilot.yaml'), smoke=True)
     cfg, env = build(config)
     try:
@@ -64,11 +64,3 @@ def test_training_factory_and_random_evaluation():
         assert env.reset(seed=29).shape == (10,)
     finally:
         env.close()
-    rows, _ = evaluate(None, config, config['eval_seeds'], random_actions=True)
-    zero, _ = evaluate(None, config, config['eval_seeds'], zero_actions=True)
-    assert len(rows) == len(zero) == 2
-    assert all(row['episode_length'] == 8 and row['truncated'] for row in rows)
-    assert all(abs(row['episode_return'] - row['reward_dist'] - row['reward_control']) < 1e-6 for row in rows)
-    assert all(row['zero_actions'] and row['control_effort'] == 0 for row in zero)
-    assert all(abs(row['goal_distance_initial'] - row['goal_distance_final'] - row['goal_progress']) < 1e-8
-               for row in rows + zero)

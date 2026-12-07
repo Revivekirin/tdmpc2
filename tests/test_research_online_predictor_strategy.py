@@ -184,7 +184,6 @@ def test_milestone_counters_serialization_and_evaluation_isolation(tmp_path):
 
 
 def test_source_and_nominal_checkpoint_provenance():
-    from research.dynamics_shift.checkpoints import file_sha256
     import run_dynamics_q as runner
     sources = runner.sources()
     assert 'tdmpc2/research/dynamics_shift/dynamics_critic.py' in sources
@@ -193,7 +192,7 @@ def test_source_and_nominal_checkpoint_provenance():
         assert hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest
     checkpoint = ROOT / 'results/nsgym/nominal-server4-20261108-nohup-01/checkpoint-000750000/model.pt'
     if checkpoint.exists():
-        assert file_sha256(checkpoint) == runner.ttt.SHA
+        assert hashlib.sha256(checkpoint.read_bytes()).hexdigest() == runner.ttt.SHA
     else:
         pytest.skip('Nominal checkpoint unavailable locally')
 

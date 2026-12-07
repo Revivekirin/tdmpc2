@@ -1,5 +1,4 @@
 """Experiment bookkeeping only; no learning algorithm implementations."""
-import csv
 import hashlib
 import importlib.metadata
 import json
@@ -45,17 +44,3 @@ def metadata(config, checkpoint=None):
                 ns_gym_tested_revision='127df4b714fe4fcf680721d8e9278a96090acd7e',
                 ns_gym_source=importlib.metadata.distribution('ns_gym').read_text('direct_url.json'),
                 created_unix=time.time())
-
-
-def csv_rows(path, rows):
-    with Path(path).open('x',newline='') as f:
-        writer=csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader(); writer.writerows(rows)
-
-
-def bootstrap(values, seed=90210, repeats=10000):
-    import numpy as np
-    a=np.asarray(values,dtype=float)
-    rng=np.random.default_rng(seed)
-    means=a[rng.integers(len(a),size=(repeats,len(a)))].mean(axis=1)
-    return [float(v) for v in np.quantile(means,[.025,.975])]

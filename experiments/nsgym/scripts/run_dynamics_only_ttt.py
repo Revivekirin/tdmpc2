@@ -275,70 +275,6 @@ def run_one(a,c,out,cond,method,schedule,seed):
     finally:env.close()
 
 
-def evaluate_snapshot(a):
-    payload=torch.load(a.snapshot,weights_only=False,map_location='cpu')
-    c=payload['configuration'];identity=payload['identity']
-    if 'replay_provenance' in payload:
-        if payload['source_hashes']!=source_hashes(a):raise ValueError('Snapshot source hash mismatch')
-        if payload['replay_provenance']['sha256']!=tree_hash(payload['adapter']['replay']):
-            raise ValueError('Snapshot replay hash mismatch')
-        if payload['predictor_optimizer_steps']!=payload['adapter']['counters'][3]:
-            raise ValueError('Snapshot predictor step mismatch')
-        if not identity['synthetic'] and digest(Path(a.checkpoint)/'model.pt')!=payload['checkpoint_sha256']:
-            raise ValueError('Snapshot nominal checkpoint hash mismatch')
-        if (not identity['synthetic'] and payload.get('checkpoint_optimizer_sha256') is not None and
-                digest(Path(a.checkpoint)/'optimizers.pt')!=payload['checkpoint_optimizer_sha256']):
-            raise ValueError('Snapshot nominal optimizer hash mismatch')
-    if identity['synthetic']!=a.synthetic: raise ValueError('Synthetic/real snapshot mismatch')
-    out=Path(a.output);out.mkdir(parents=True,exist_ok=False)
-    agent,_=load_agent(a);adapter=make_adapter(agent,c,identity['method'],identity['adaptation_seed'])
-    assert tree_hash(adapter.fixed_state())==payload['fixed_hash']
-    adapter.load_state_dict(payload['adapter'])
-    assert tree_hash(agent.model.state_dict())==payload['model_hash']
-    before=tree_hash(adapter.state_dict());aux=tree_hash(aux_state(agent))
-    assert aux==payload['auxiliary_hash'], 'Original optimizer/scale mismatch'
-    cond={k:identity[k] for k in ('parameter','severity')};allrows=[];allsteps=[];fixedrows=[]
-    # Evaluation is a separate process/model; the source run is never mutated.
-    with adapter.held_out(allow_in_episode=True):
-        try: adapter.observe(torch.zeros(17),torch.zeros(6),torch.zeros(17),1)
-        except RuntimeError: pass
-        else: raise AssertionError('Held-out replay write accepted')
-        for kind,schedule in [('shifted',identity['schedule']),('nominal','nominal')]:
-            for seed in c['evaluation_seeds']:
-                seeded(seed);env=environment(c,cond,schedule)
-                try:
-                    rr=[x[0] for x in rollout(agent,adapter,c,cond,schedule,seed,env,0,False)]
-                    allsteps.extend([dict(kind=kind,**r) for r in rr])
-                    allrows.append(dict(kind=kind,seed=seed,episode_return=sum(r['reward'] for r in rr),
-                        return_per_step=np.mean([r['reward'] for r in rr]),velocity=np.mean([r['velocity'] for r in rr]),
-                        control_cost=sum(r['control_cost'] for r in rr),action_saturation=np.mean([r['action_component_saturation'] for r in rr]),
-                        episode_length=len(rr),terminated=rr[-1]['terminated'],truncated=rr[-1]['truncated']))
-                finally:env.close()
-        if a.fixed_data:
-            # Original frozen raw episodes, never online adaptation trajectories.
-            episode_table=Path(a.fixed_data)/'episodes.csv'
-            with episode_table.open() as f: source=list(csv.DictReader(f))
-            reference=read(Path(a.fixed_data)/'manifest.json')
-            assert reference['expected_checkpoint_sha256']==SHA
-            assert read(Path(a.fixed_data)/'completion.json')['status']=='PASS'
-            source=[r for r in source if r['parameter']==identity['parameter'] and float(r['severity'])==identity['severity'] and int(r['seed']) in c['evaluation_seeds'] and r['schedule']==identity['schedule']]
-            if set(int(r['seed']) for r in source)!=set(c['evaluation_seeds']) or len(source)!=len(c['evaluation_seeds']):
-                raise ValueError('Fixed data must contain exactly one episode for every held-out seed/condition')
-            for r in source:
-                # Existing collector names raw files via file field (resolved below).
-                path=Path(a.fixed_data)/r['data_file']
-                with np.load(path) as z:
-                    values=[error(agent,o,ac,n) for o,ac,n in zip(z['observations'][:-1],z['actions'],z['observations'][1:])]
-                fixedrows.append(dict(seed=int(r['seed']),latent_mse=float(np.mean(values)),samples=len(values),source=str(path),sha256=digest(path)))
-    assert tree_hash(adapter.state_dict())==before and tree_hash(aux_state(agent))==aux
-    rows(out/'heldout_episodes.csv',allrows);rows(out/'heldout_steps.csv',allsteps)
-    if fixedrows:rows(out/'heldout_fixed_data.csv',fixedrows)
-    js(out/'manifest.json',dict(identity=identity,checkpoint_sha256=payload['checkpoint_sha256'],snapshot=str(Path(a.snapshot).resolve()),snapshot_sha256=digest(a.snapshot),
-        budget=adapter.transitions,gradient_updates=adapter.gradient_steps,update_seconds=adapter.update_compute_time,
-        fixed_data_status='MEASURED' if fixedrows else 'NOT_MEASURED',configuration=c))
-    js(out/'completion.json',dict(status='PASS',adapter_hash_before=before,adapter_hash_after=tree_hash(adapter.state_dict()),heldout_leakage=False))
-
-
 def run_experiment(a,c):
     parameter,severity,seed_filter=(getattr(a,key,None) for key in ('parameter','severity','seed'))
     selected_conditions=[cond for cond in c['conditions'] if
@@ -396,15 +332,14 @@ def run_experiment(a,c):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['smoke','run','evaluate'])
+    p.add_argument('command',choices=['smoke','run'])
     p.add_argument('--config',default=str(DEFAULT));p.add_argument('--checkpoint',default=str(ROOT/'results/nsgym/nominal-server4-20261108-nohup-01/checkpoint-000750000'))
     p.add_argument('--output',required=True);p.add_argument('--method',choices=['all','frozen','decision','episode'],default='all')
     p.add_argument('--schedule',choices=['fixed','abrupt'],default='fixed')
     p.add_argument('--parameter',choices=['bthigh_damping','torso_mass'])
     p.add_argument('--severity',type=float)
     p.add_argument('--seed',type=int)
-    p.add_argument('--synthetic',action='store_true',help='CPU fixture only; smoke or evaluation of synthetic snapshots')
-    p.add_argument('--snapshot');p.add_argument('--fixed-data',help='Original Frozen stage directory containing episodes.csv and raw NPZ')
+    p.add_argument('--synthetic',action='store_true',help='CPU fixture only; smoke does not produce scientific results')
     p.add_argument('--resume',action='store_true',help='Resume an incomplete run, preserving PASS conditions and archiving partial ones')
     p.add_argument('--dry-run',action='store_true')
     p.add_argument('--predictor-strategy',choices=['adam','sam_adam'])
@@ -413,7 +348,6 @@ def main():
     a=p.parse_args()
     if a.synthetic and a.command=='run':p.error('Synthetic is restricted to smoke')
     if a.resume and a.command!='run':p.error('--resume is supported only for run')
-    if a.command=='evaluate' and not a.snapshot:p.error('--snapshot required')
     c=configuration(a)
     if a.predictor_strategy is not None:c['predictor_update_strategy']=a.predictor_strategy
     if a.sam_radius is not None:c['sam_radius']=a.sam_radius
@@ -426,7 +360,6 @@ def main():
     if a.dry_run:
         print(json.dumps(dict(command=a.command,configuration=c,synthetic=a.synthetic),indent=2));return
     dependencies()
-    if a.command=='evaluate':evaluate_snapshot(a);return
     run_experiment(a,c)
 
 if __name__=='__main__':main()

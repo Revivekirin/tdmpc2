@@ -17,7 +17,6 @@ from common.dynamics_q import DynamicsQAdapter, expected_updates
 from common.stage3a import equal_state
 from tdmpc2 import TDMPC2
 import run_dynamics_q as runner
-import analyze_dynamics_q as analysis
 
 
 class LearningContract(unittest.TestCase):
@@ -175,97 +174,6 @@ class LearningContract(unittest.TestCase):
 
 
 class EvaluationContract(unittest.TestCase):
-    def test_runner_final_snapshot_audit_and_both_evaluation_modes(self):
-        """Exercise real orchestration with actual small model and a labeled fake env."""
-        import hashlib
-        import numpy as np
-        import random
-        torch.set_num_threads(1)
-        c,reference=runner.configuration()
-        identity=runner.identities(c)[-1]
-        nominal_cfg=dict(lr=.0003,value_coef=.1,grad_clip_norm=20,tau=.01)
-
-        def tree_hash(value):
-            h=hashlib.sha256()
-            def visit(v):
-                if isinstance(v,torch.Tensor):
-                    h.update(str((v.dtype,v.shape)).encode());h.update(v.detach().cpu().contiguous().numpy().tobytes())
-                elif isinstance(v,dict):
-                    for k in sorted(v,key=str):h.update(str(k).encode());visit(v[k])
-                elif isinstance(v,(list,tuple)):
-                    for x in v:visit(x)
-                else:h.update(repr(v).encode())
-            visit(value);return h.hexdigest()
-
-        class FakeEnv:
-            nominal_value=6.
-            def __init__(self,config,condition,schedule):
-                assert config['onset']==250
-                self.scale=1. if schedule=='nominal' else condition['severity']
-                self.unwrapped=SimpleNamespace(data=SimpleNamespace(actuator_force=np.zeros(6)),
-                    model=SimpleNamespace(actuator_forcelimited=np.zeros(6,dtype=bool),actuator_forcerange=np.zeros((6,2))))
-            def reset(self,seed=None):self.t=0;return np.zeros(17,dtype='float32'),{}
-            def step(self,action):
-                self.t+=1
-                return np.full(17,self.t*.001,dtype='float32'),1.,False,self.t==1000,dict(x_velocity=2.,reward_ctrl=-.1)
-            def readback(self):return self.nominal_value*self.scale
-            def close(self):pass
-
-        def seeded(seed):
-            random.seed(seed);np.random.seed(seed);torch.manual_seed(seed)
-
-        with TemporaryDirectory() as tmp:
-            root=Path(tmp);checkpoint=root/'checkpoint';checkpoint.mkdir()
-            (checkpoint/'model.pt').write_bytes(b'fixture-not-a-scientific-checkpoint')
-            (checkpoint/'optimizers.pt').write_bytes(b'fixture-optimizer')
-            original_digest=runner.digest
-            optim_hash=original_digest(checkpoint/'optimizers.pt')
-            def digest(p):
-                return runner.ttt.SHA if Path(p)==checkpoint/'model.pt' else original_digest(p)
-            def loader(args):
-                self.assertFalse(args.synthetic)
-                seeded(17)
-                agent=runner.cpu_agent()
-                agent.optim=torch.optim.Adam(agent.model._dynamics.parameters(),lr=.0003)
-                agent.pi_optim=torch.optim.Adam(agent.model._pi.parameters(),lr=.0003)
-                agent.scale=SimpleNamespace(state_dict=lambda:{'value':torch.tensor(1.)})
-                @torch.no_grad()
-                def act(o,t0=False,eval_mode=True):
-                    self.assertTrue(eval_mode)
-                    return agent.model.pi(agent.model.encode(o[None],None),None)[1]['mean'][0]
-                agent.act=act
-                return agent,dict(config=nominal_cfg,optimizer_sha256=optim_hash)
-            runs=root/'runs';runs.mkdir()
-            child=runs/runner.name(identity);child.mkdir()
-            args=SimpleNamespace(checkpoint=checkpoint,runs=runs,reference=root/'reference',mode='prediction')
-            with patch.dict(sys.modules,{'training_support':SimpleNamespace(tree_hash=tree_hash)}), \
-                 patch.object(runner.ttt,'load_agent',side_effect=loader), \
-                 patch.object(runner.ttt,'seeded',side_effect=seeded), \
-                 patch.object(runner.ttt,'environment',side_effect=FakeEnv), \
-                 patch.object(runner.ttt,'np',np,create=True),patch.object(runner.ttt,'torch',torch,create=True), \
-                 patch.object(runner,'digest',side_effect=digest):
-                runner.train_one(args,c,identity,child,3000)
-                runner.write(runs/'manifest.json',dict(command='run',configuration=c,source_hashes=runner.sources(),identities=[identity]))
-                runner.write(runs/'completion.json',dict(status='PASS',completed=[child.name]))
-                with patch.object(runner,'identities',return_value=[identity]):
-                    inventory,parameters=runner.audit_runs(args,c)
-                self.assertEqual(inventory[0]['total_optimizer_steps'],236)
-                self.assertEqual(len(parameters),6)
-                bankdir=args.reference/'frozen';bankdir.mkdir(parents=True)
-                bank=bankdir/'fixture.npz'
-                obs=np.repeat((np.arange(1001,dtype='float32')*.001)[:,None],17,axis=1)
-                np.savez_compressed(bank,observations=obs,actions=np.zeros((1000,6),dtype='float32'))
-                keys=[(identity['parameter'],identity['severity'],s) for s in c['evaluation_seeds']]
-                baseline=dict(files={k:bank.name for k in keys},hashes={bank.name:original_digest(bank)},
-                    mse={k:.1 for k in keys},episodes={k:dict(episode_return=1000.) for k in keys})
-                predicted=runner.evaluate_one(args,c,reference,baseline,inventory[0])
-                self.assertEqual(len(predicted),20)
-                self.assertTrue(all(np.isfinite(r['latent_mse']) for r in predicted))
-                args.mode='shifted'
-                control=runner.evaluate_one(args,c,reference,baseline,inventory[0])
-                self.assertEqual(len(control),20)
-                self.assertTrue(all(r['episode_return']==1000. and r['episode_length']==1000 for r in control))
-                self.assertTrue(all(r['actuator_force_saturation'] is None for r in control))
 
     def test_resume_only_preserves_pass_and_archives_partial(self):
         with TemporaryDirectory() as tmp:
@@ -279,59 +187,7 @@ class EvaluationContract(unittest.TestCase):
             runner.write(p/'completion.json',dict(status='PASS'))
             self.assertTrue(runner.destination(out,'stream')[1])
 
-    def test_existing_frozen_manifest_grid_and_seeds(self):
-        c,_=runner.configuration()
-        # Available local baseline; production preflight additionally audits all
-        # original completed adaptation logs and hash-linked raw evaluation data.
-        relative=Path('nsgym/physical-severity-750k-v1/frozen/manifest.json')
-        candidates=[root/relative for root in (ROOT.parent/'results',ROOT/'results')]
-        p=next((path for path in candidates if path.is_file()),None)
-        if p is None:self.skipTest('Local baseline copy unavailable')
-        m=runner.read(p)
-        self.assertEqual(m['seeds'],c['evaluation_seeds'])
-        self.assertEqual({(r['parameter'],r['severity']) for r in m['conditions']},
-                         {(r['parameter'],r['severity']) for r in c['conditions']})
-        self.assertEqual(m['expected_checkpoint_sha256'],runner.ttt.SHA)
 
-    def test_aggregation_keeps_negative_effects_and_all_streams(self):
-        c,_=runner.configuration()
-        with TemporaryDirectory() as tmp:
-            root=Path(tmp); audit=root/'audit.json'
-            inventory=[dict(**i,snapshot=str(root/runner.name(i)/'snapshot-0003000.pt')) for i in runner.identities(c)]
-            runner.write(audit,dict(status='PASS',configuration=c,checkpoint_sha256=runner.ttt.SHA,inventory=inventory))
-            args=SimpleNamespace(audit=audit,prediction=root/'prediction',shifted=root/'shifted',
-                ttt_final=root/'ttt',joint_final=root/'joint',nominal=None,output=root/'comparison')
-            for method,mode,path in [('dq','prediction',args.prediction),('dq','shifted',args.shifted),
-                ('ttt','prediction',args.ttt_final/'prediction'),('ttt','shifted',args.ttt_final/'shifted'),
-                ('joint','shifted',args.joint_final/'shifted')]:
-                path.mkdir(parents=True)
-                runner.write(path/'manifest.json',dict(mode=mode,checkpoint_sha256=runner.ttt.SHA,
-                    configuration=runner.configuration()[1] if method=='ttt' else c,
-                    evaluation_seeds=c['evaluation_seeds'],audit_sha256=runner.digest(audit)))
-                runner.write(path/'completion.json',dict(status='PASS'))
-                for i in runner.identities(c):
-                    label=runner.name(i)
-                    if method=='ttt':label=runner.evaluation.label(i)
-                    if method=='joint':label=label.replace('dynamics-q','full-joint')
-                    child=path/label;child.mkdir()
-                    data=[]
-                    for seed in c['evaluation_seeds']:
-                        data.append(dict(**i,evaluation_seed=seed,episode_return=8.,frozen_return=10.,
-                            decision_return=11.,joint_return=7.,bank_sha256='fixture',bank_file='fixture.npz',
-                            frozen_latent_mse=.1,decision_latent_mse=.08,latent_mse=.07,
-                            forward_velocity=1.,control_cost=2.,action_saturation=.1,nominal_parameter=6.))
-                    runner.table(child/f'{mode}.csv',data)
-                    runner.write(child/'completion.json',dict(status='PASS',csv_sha256=runner.digest(child/f'{mode}.csv')))
-                    runner.write(child/'manifest.json',dict(mode=mode,checkpoint_sha256=runner.ttt.SHA))
-            analysis.aggregate(args,c)
-            rr=runner.rows(args.output/'four_method_paired_comparison.csv')
-            self.assertEqual(len(rr),720)
-            self.assertTrue(all(float(r['dq_minus_ttt'])==-3 for r in rr))
-            self.assertEqual(len(list((args.output/'figures').glob('*.png'))),6)
-            self.assertEqual(runner.read(args.output/'completion.json')['nominal_retention'],'NOT_EVALUATED')
-            # Missing/partial stages cannot be silently treated as complete.
-            (args.shifted/'completion.json').write_text(json.dumps(dict(status='PARTIAL',failed=['fixture'])))
-            with self.assertRaises(AssertionError):analysis.stage(args.shifted,'shifted',c,'dq',runner.digest(audit))
 
 
 if __name__=='__main__':

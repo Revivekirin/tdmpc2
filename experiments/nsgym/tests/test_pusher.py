@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tdmpc2'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from envs.nsgym import Pusher
-from training_support import config_from_file, build, evaluate
+from training_support import config_from_file, build
 
 
 def test_nominal_matches_gymnasium_with_normalized_actions():
@@ -80,7 +80,7 @@ def test_shift_changes_simulator_trajectory():
         shifted.close()
 
 
-def test_training_factory_and_random_evaluation():
+def test_training_factory():
     config = config_from_file(Path('experiments/nsgym/configs/train_pusher_pilot.yaml'), smoke=True)
     cfg, env = build(config)
     try:
@@ -90,10 +90,3 @@ def test_training_factory_and_random_evaluation():
         assert env.reset(seed=23).shape == (23,)
     finally:
         env.close()
-    rows, _ = evaluate(None, config, config['eval_seeds'], random_actions=True)
-    zero, _ = evaluate(None, config, config['eval_seeds'], zero_actions=True)
-    assert len(rows) == 2
-    assert all(r['episode_length'] == 8 and r['mass_parameter'] == Pusher.PARAMETER for r in rows)
-    assert all(abs(r['episode_return'] - r['reward_dist'] - r['reward_near'] - r['reward_control']) < 1e-4 for r in rows)
-    assert all(r['zero_actions'] and r['control_effort'] == 0 for r in zero)
-    assert all(abs(r['goal_distance_initial'] - r['goal_distance_final'] - r['goal_progress']) < 1e-8 for r in rows + zero)
