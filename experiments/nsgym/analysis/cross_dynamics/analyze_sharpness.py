@@ -9,12 +9,13 @@ import sys
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(ROOT / "experiments/nsgym/scripts"))
 sys.path.append(str(ROOT / "tdmpc2"))
 from audit_cross_dynamics_inputs import file_sha256
-from run_cross_sharpness_grid import BANK_SEEDS, RADII, SEVERITIES
+from run_sharpness_grid import BANK_SEEDS, RADII, SEVERITIES
 from tdmpc2.research.dynamics_shift.cross_dynamics import paired_cluster_interval
 
 METHODS = ("D-Adam", "D-SAM", "DQ-Adam", "DQ-SAM")

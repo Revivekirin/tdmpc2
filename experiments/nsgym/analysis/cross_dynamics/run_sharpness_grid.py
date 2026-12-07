@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "experiments/nsgym/scripts"))
 from audit_cross_dynamics_inputs import file_sha256
 
 RADII = (0.001, 0.01)
@@ -89,7 +91,7 @@ def main():
                 raise ValueError(f"Existing sharpness protocol differs: {target}")
             print(f"SKIP PASS {number}/{len(work)} {target}", flush=True)
             continue
-        command = [sys.executable, "-u", str(Path(__file__).with_name("evaluate_cross_sharpness.py")),
+        command = [sys.executable, "-u", str(ROOT / "experiments/nsgym/scripts/evaluate_cross_sharpness.py"),
                    "--checkpoint", str(args.results / "nominal-server4-20261108-nohup-01/checkpoint-000750000"),
                    "--snapshot", str(snapshot), "--method", row["method"],
                    "--parameter", row["training_parameter"], "--evaluation-severity", str(severity),

@@ -26,8 +26,8 @@ def module(name, path):
 cross = module("research_cross_dynamics_direct", "tdmpc2/research/dynamics_shift/cross_dynamics.py")
 flat = module("research_flatness_direct", "tdmpc2/research/dynamics_shift/flatness.py")
 grid = module("research_cross_grid_direct", "experiments/nsgym/scripts/run_cross_dynamics_grid.py")
-sharp_grid = module("research_sharp_grid_direct", "experiments/nsgym/scripts/run_cross_sharpness_grid.py")
-sharp_analysis = module("research_sharp_analysis_direct", "experiments/nsgym/scripts/analyze_cross_sharpness.py")
+sharp_grid = module("research_sharp_grid_direct", "experiments/nsgym/analysis/cross_dynamics/run_sharpness_grid.py")
+sharp_analysis = module("research_sharp_analysis_direct", "experiments/nsgym/analysis/cross_dynamics/analyze_sharpness.py")
 
 
 def test_final_sharpness_grid_covers_each_matched_checkpoint_and_bank():
