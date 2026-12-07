@@ -1,3 +1,8 @@
 # NS-Gym results
 
-Local outputs from `experiments/nsgym/scripts/smoke.py` belong here. Existing output files are never overwritten. Four `*-validation.json` artifacts record the initial real-MuJoCo checks, with physical parameter logs separated from agent inputs. Results remain git-ignored unless explicitly added; copy this directory when backing up experiment data. Validation summaries are tracked under `experiments/nsgym/validation/`.
+Historical checkpoints, adaptation snapshots, evaluation outputs, and four
+initial validation JSON files live here. Existing outputs are read-only inputs
+to the checkpoint audit. Run scripts/audit_nsgym_checkpoints.py with an explicit
+results root and a new output directory; it never overwrites this data.
+Results remain git-ignored unless explicitly added. Back up this directory
+separately from the source repository.

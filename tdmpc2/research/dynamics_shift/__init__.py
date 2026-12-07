@@ -1,27 +1,34 @@
-"""Canonical dynamics-shift adaptation and compatibility composition."""
+"""Dynamics shift adaptation and checkpoint inspection.
 
-from .factory import AdaptationBinding, compose_adaptation
-from .interfaces import (
-    AdaptationConfig,
-    AdaptationRunner,
-    AdaptationState,
-    AdaptationStrategy,
-    Method,
-)
-from .replay import AdaptationReplayBuffer
-from .schedule import UpdateSchedule
-from .audit import ParameterInvarianceAudit
-from .dynamics import DynamicsAdaptation
-from .decision import DecisionAdapter
-from .dynamics_critic import DynamicsCriticAdaptation
-from .runner import AdaptationRunner, TransitionEvent
-from .joint import JointAdaptation
+Submodules load on demand so static checkpoint inspection needs no torch.
+"""
 
-__all__ = [
-    "AdaptationBinding", "AdaptationConfig", "AdaptationReplayBuffer",
-    "AdaptationRunner", "AdaptationState", "AdaptationStrategy", "Method",
-    "UpdateSchedule", "ParameterInvarianceAudit", "DynamicsAdaptation",
-    "DecisionAdapter", "DynamicsCriticAdaptation",
-    "TransitionEvent", "JointAdaptation",
-    "compose_adaptation",
-]
+from importlib import import_module
+
+_EXPORTS = {
+    "AdaptationBinding": "factory",
+    "compose_adaptation": "factory",
+    "AdaptationConfig": "interfaces",
+    "AdaptationState": "interfaces",
+    "AdaptationStrategy": "interfaces",
+    "Method": "interfaces",
+    "AdaptationReplayBuffer": "replay",
+    "UpdateSchedule": "schedule",
+    "ParameterInvarianceAudit": "audit",
+    "DynamicsAdaptation": "dynamics",
+    "DecisionAdapter": "decision",
+    "DynamicsCriticAdaptation": "dynamics_critic",
+    "AdaptationRunner": "runner",
+    "TransitionEvent": "runner",
+    "JointAdaptation": "joint",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(f".{_EXPORTS[name]}", __name__), name)
+    globals()[name] = value
+    return value

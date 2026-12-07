@@ -20,3 +20,6 @@ Training entry points remain in `experiments/nsgym/scripts/`:
 - `run_reacher_pipeline.py`, `run_reacher_dynamics_q.py`, and `run_reacher_objective_matrix.py`: Reacher adaptation.
 
 Existing checkpoints and results are preserved under `results/nsgym/`. Saved manifests may record historical source hashes and absolute paths; a changed runner requires a fresh smoke before a new training run. These checkpoints are not exact resumable training states.
+
+Read-only checkpoint inspection and evaluation planning are described in
+[CHECKPOINT_AUDIT.md](CHECKPOINT_AUDIT.md). They do not run adaptation training.
