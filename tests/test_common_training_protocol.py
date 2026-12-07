@@ -47,6 +47,17 @@ def test_d_only_cli_loads_protocol_before_cuda_dependencies(monkeypatch, tmp_pat
     assert called == ['dependencies', 'run']
 
 
+def test_d_only_source_hashes_accept_relative_config(monkeypatch):
+    import run_dynamics_only_ttt as runner
+
+    monkeypatch.setattr(runner, 'SeverityHalfCheetah', runner.tiny_agent, raising=False)
+    config = Path('experiments/nsgym/configs/dynamics_only_ttt.json')
+    relative = runner.source_hashes(type('Args', (), dict(config=config))())
+    absolute = runner.source_hashes(type('Args', (), dict(config=ROOT/config))())
+    assert relative == absolute
+    assert str(config) in relative
+
+
 @pytest.mark.parametrize('strategy,radius', [('adam', 0.), ('sam_adam', .03)])
 def test_dq_update_record_does_not_change_model_optimizer_or_rng(strategy, radius):
     plain_agent, plain = prepared(strategy, radius)

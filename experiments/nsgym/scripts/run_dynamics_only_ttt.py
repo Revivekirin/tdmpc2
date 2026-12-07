@@ -136,13 +136,13 @@ def load_agent(a):
 def source_hashes(a):
     import inspect
     from common import stage3a, decision_ttt
-    paths=[Path(__file__),Path(a.config),Path(inspect.getfile(stage3a)),Path(inspect.getfile(decision_ttt)),Path(inspect.getfile(SeverityHalfCheetah))]
+    paths=[Path(__file__),Path(a.config).resolve(),Path(inspect.getfile(stage3a)),Path(inspect.getfile(decision_ttt)),Path(inspect.getfile(SeverityHalfCheetah))]
     core=Path(inspect.getfile(stage3a)).parents[1]
     paths += [core/'tdmpc2.py',core/'common/world_model.py',core/'envs/nsgym/halfcheetah.py',ROOT/'experiments/nsgym/configs/evaluation_seed_splits.yaml',ROOT/'experiments/nsgym/configs/physical_severity_grid.yaml']
     paths += [ROOT/'tdmpc2/research/dynamics_shift'/name for name in
               ('dynamics.py','decision.py','predictor_update.py','replay.py',
                'schedule.py','runner.py','audit.py','objectives.py')]
-    return {str(p.relative_to(ROOT)):digest(p) for p in paths}
+    return {str(p.resolve().relative_to(ROOT)):digest(p) for p in paths}
 
 
 def aux_state(agent):
