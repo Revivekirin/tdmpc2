@@ -32,6 +32,21 @@ def test_protocol_cadence_and_budget_filter():
         TrainingProtocol(dict(version=2))
 
 
+def test_d_only_cli_loads_protocol_before_cuda_dependencies(monkeypatch, tmp_path):
+    import run_dynamics_only_ttt as runner
+    from research.dynamics_shift import training_protocol
+
+    called = []
+    monkeypatch.setattr(training_protocol, 'require_clean_revision', lambda root: 'revision')
+    monkeypatch.setattr(runner, 'dependencies', lambda: called.append('dependencies'))
+    monkeypatch.setattr(runner, 'run_experiment', lambda args, config: called.append('run'))
+    monkeypatch.setattr(sys, 'argv', [str(runner.__file__), 'run', '--output',
+                                    str(tmp_path/'not-created'), '--training-protocol',
+                                    str(ROOT/'experiments/nsgym/configs/common_training_protocol_v1.json')])
+    runner.main()
+    assert called == ['dependencies', 'run']
+
+
 @pytest.mark.parametrize('strategy,radius', [('adam', 0.), ('sam_adam', .03)])
 def test_dq_update_record_does_not_change_model_optimizer_or_rng(strategy, radius):
     plain_agent, plain = prepared(strategy, radius)

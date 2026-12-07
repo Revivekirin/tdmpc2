@@ -408,6 +408,10 @@ def main():
     if a.sam_radius is not None:c['sam_radius']=a.sam_radius
     if a.snapshot_budgets is not None:c['snapshot_budgets']=a.snapshot_budgets
     if a.training_protocol and a.command=='run' and not a.dry_run:
+        for root in (ROOT/'tdmpc2',ROOT/'tdmpc2/tdmpc2'):
+            if (root/'research/dynamics_shift/training_protocol.py').is_file():
+                sys.path.insert(0,str(root))
+                break
         from research.dynamics_shift.training_protocol import TrainingProtocol, require_clean_revision
         TrainingProtocol.load(a.training_protocol)
         require_clean_revision(ROOT)
