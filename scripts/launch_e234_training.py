@@ -283,7 +283,7 @@ def main():
     counts = summary(root, queue)
     print(json.dumps(dict(revision=rev, targets=288, by_experiment={
         "e2-shifted": 240, "e3-nominal": 24, "e4-sam-radius": 24}, **counts,
-        gpus=gpus, workers_per_gpu=a.workers_per_gpu), flush=True))
+        gpus=gpus, workers_per_gpu=a.workers_per_gpu)), flush=True)
     if a.action == "plan":
         return
     lock_file = (root / "launcher.lock").open("w")
