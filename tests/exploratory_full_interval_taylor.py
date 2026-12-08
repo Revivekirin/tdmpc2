@@ -349,7 +349,12 @@ def render(output: Path, rows: list[dict], summaries: list[dict]) -> None:
             ax.plot([low-pad,high+pad],[low-pad,high+pad],"k--",linewidth=.8)
             ax.set(xlabel="First-order A",ylabel="Measured C",title=f"{family} {law}")
     fig.suptitle("First-order prediction versus actual full-interval H1 loss change")
-    fig.tight_layout()
+    method_handles=[Line2D([0],[0],marker=markers[m],color="black",linestyle="None",label=m)
+                    for m in METHODS]
+    seed_handles=[Line2D([0],[0],marker="o",color=colors[s],linestyle="None",label=str(s))
+                  for s in SEEDS]
+    fig.legend(handles=method_handles+seed_handles,loc="lower center",ncol=7,fontsize=8)
+    fig.tight_layout(rect=(0,.07,1,.96))
     for suffix in ("png","pdf"):
         path=figures/f"03_first_order.{suffix}"
         if not path.exists():fig.savefig(path,dpi=180)
