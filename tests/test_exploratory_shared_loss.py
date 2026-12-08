@@ -32,6 +32,20 @@ class SharedLossAnalysisTests(unittest.TestCase):
         self.assertIn("online-sam-grid12-v1/dq-sam", str(sam))
         self.assertNotEqual(d, sam)
 
+    def test_findings_matches_csv_string_seed_to_integer_seed(self):
+        rows = []
+        for family in analysis.FAMILIES:
+            for horizon in analysis.HORIZONS:
+                for method in analysis.METHODS:
+                    for seed in analysis.SEEDS:
+                        rows.append(dict(family=family, horizon=horizon, method=method,
+                                         adaptation_seed=str(seed), milestone=3000,
+                                         nominal_mse=1.0, shifted_mse=2.0,
+                                         acceptable=0, region_distance=(0.5 if "SAM" in method else 1.0)))
+        report = analysis.findings(rows, dict(status="PARTIAL", available_snapshots=90))
+        self.assertIn("D-SAM closer than D-Adam at matched t=3000: 3/3", report)
+        self.assertIn("DQ-SAM closer than DQ-Adam at matched t=3000: 3/3", report)
+
 
 if __name__ == "__main__":
     unittest.main()

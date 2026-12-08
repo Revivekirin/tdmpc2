@@ -312,7 +312,7 @@ def findings(rows: list[dict], info: dict) -> str:
                 tradeoff_steps = 0
                 entered_then_left = 0
                 for seed in SEEDS:
-                    path = sorted((r for r in selected if r["adaptation_seed"] == seed),
+                    path = sorted((r for r in selected if str(r["adaptation_seed"]) == str(seed)),
                                   key=lambda r: r["milestone"])
                     tradeoff_steps += sum((b["nominal_mse"] > a["nominal_mse"] and
                                            b["shifted_mse"] < a["shifted_mse"])
@@ -331,10 +331,10 @@ def findings(rows: list[dict], info: dict) -> str:
                                 {r["milestone"] for r in subset if r["method"] == sam})
                 for milestone in common:
                     better = sum(next(r for r in subset if r["method"] == sam and
-                                      r["adaptation_seed"] == seed and
+                                      str(r["adaptation_seed"]) == str(seed) and
                                       r["milestone"] == milestone)["region_distance"] <
                                  next(r for r in subset if r["method"] == adam and
-                                      r["adaptation_seed"] == seed and
+                                      str(r["adaptation_seed"]) == str(seed) and
                                       r["milestone"] == milestone)["region_distance"]
                                  for seed in SEEDS)
                     text.append(f"- {sam} closer than {adam} at matched t={milestone}: "
@@ -345,6 +345,57 @@ def findings(rows: list[dict], info: dict) -> str:
                  "Prediction overlap cannot establish closed-loop control robustness. "
                  "Cross-condition bank visitation also differs.", ""])
     return "\n".join(text)
+
+
+def finish(output: Path) -> None:
+    """Finish a completed evaluation after a report-only failure; never load a model."""
+    info = json.loads((output / "manifest.json").read_text())
+    raw = read_csv(output / "raw_losses.csv")
+    summary = read_csv(output / "summary.csv")
+    pareto = read_csv(output / "observed_pareto.csv")
+    expected_raw = (2 + info["available_snapshots"]) * 80
+    expected_summary = (2 + info["available_snapshots"]) * 2
+    if (len(raw) != expected_raw or len(summary) != expected_summary or
+            len(pareto) != expected_summary):
+        raise ValueError("Saved evaluation coverage is incomplete")
+    checkpoint_hashes = {r["sha256"] for r in read_csv(output / "checkpoint_inventory.csv")}
+    checkpoint_hashes.add(info["nominal_model_sha256"])
+    bank_hashes = {r["sha256"] for r in read_csv(output / "bank_inventory.csv")}
+    grouped = defaultdict(list)
+    for row in raw:
+        if (row["checkpoint_sha256"] not in checkpoint_hashes or
+                row["bank_sha256"] not in bank_hashes or
+                not math.isfinite(float(row["mse"]))):
+            raise ValueError("Saved raw row has invalid provenance or loss")
+        key = (row["family"], row["method"], row["adaptation_seed"],
+               int(row["milestone"]), row["horizon"], row["bank_role"])
+        grouped[key].append(float(row["mse"]))
+    for row in summary:
+        base = (row["family"], row["method"], row["adaptation_seed"],
+                int(row["milestone"]), row["horizon"])
+        for role in ("nominal", "shifted"):
+            values = grouped[base + (role,)]
+            if (len(values) != 20 or not math.isclose(
+                    statistics.fmean(values), float(row[f"{role}_mse"]),
+                    rel_tol=1e-10, abs_tol=1e-12)):
+                raise ValueError("Saved summary differs from raw bank losses")
+        row["milestone"] = int(row["milestone"])
+        row["acceptable"] = int(row["acceptable"])
+        for field in ("nominal_mse", "shifted_mse", "region_distance"):
+            row[field] = float(row[field])
+    figures = output / "figures"
+    if len(list(figures.glob("*.png"))) != 12 or len(list(figures.glob("*.pdf"))) != 12:
+        raise ValueError("Saved figures are incomplete")
+    info.update(status="PARTIAL" if info["missing_snapshots"] else "PASS",
+                evaluated_rows=len(raw), summary_rows=len(summary),
+                observed_acceptable=sum(r["acceptable"] for r in summary),
+                figures_png=12, optimizer_steps=0, simulator_steps=0,
+                raw_losses_sha256=sha256(output / "raw_losses.csv"),
+                report_recovered_without_model_evaluation=True)
+    (output / "FINDINGS.md").write_text(findings(summary, info))
+    (output / "manifest.json").write_text(json.dumps(info, indent=2) + "\n")
+    print(f"{info['status']} report recovered from {len(raw)} saved raw rows; "
+          "no model evaluation", flush=True)
 
 
 def run(output: Path, batch_size: int) -> None:
@@ -444,7 +495,7 @@ def read_csv(path: Path) -> list[dict]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("audit", "run", "analyze"))
+    parser.add_argument("phase", choices=("audit", "run", "analyze", "finish"))
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--batch-size", type=int, default=2048)
     args = parser.parse_args()
@@ -454,8 +505,10 @@ def main() -> None:
         if args.batch_size < 1 or (args.output / "raw_losses.csv").exists():
             raise ValueError("Invalid batch size or raw losses already exist")
         run(args.output, args.batch_size)
-    else:
+    elif args.phase == "analyze":
         analyze(args.output)
+    else:
+        finish(args.output)
 
 
 if __name__ == "__main__":
