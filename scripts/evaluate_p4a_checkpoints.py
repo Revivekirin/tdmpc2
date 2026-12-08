@@ -145,6 +145,16 @@ def online_rows(p3root, queue, nominal_sha):
 
 def write_online(output, p3root, queue, nominal_sha):
     path = output / "tables/online_reward.csv"
+    curve_path = output / "tables/online_reward_curve.csv"
+    if path.is_file() and curve_path.is_file() and (
+            p3root / "queue_completion.json").is_file() and (
+            core.read(p3root / "queue_completion.json").get("status") == "PASS"):
+        with curve_path.open(newline="") as stream:
+            return [dict(row, radius=float(row["radius"]), severity=float(row["severity"]),
+                         environment_steps=int(row["environment_steps"]),
+                         optimizer_steps=int(row["optimizer_steps"]),
+                         mean_reward=float(row["mean_reward"]), seed_count=int(row["seed_count"]))
+                    for row in csv.DictReader(stream)]
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     fields = ("experiment", "method", "radius", "parameter", "severity", "adaptation_seed",
@@ -173,7 +183,7 @@ def write_online(output, p3root, queue, nominal_sha):
                    optimizer_steps=round(mean(optimizer_by_condition[key])),
                    mean_reward=mean(values), seed_count=len(values))
               for key, values in sorted(by_condition.items(), key=str)]
-    write_csv(output / "tables/online_reward_curve.csv", points)
+    write_csv(curve_path, points)
     return points
 
 
@@ -273,10 +283,12 @@ def main():
     p.add_argument("--max-util", type=int, default=90)
     p.add_argument("--poll-seconds", type=int, default=120)
     p.add_argument("--max-jobs-per-pass", type=int, default=12)
+    p.add_argument("--aggregate-every", type=int, default=120)
     p.add_argument("--max-failures", type=int, default=3)
     p.add_argument("--verbose-status", action="store_true")
     args = p.parse_args()
-    if args.max_jobs_per_pass < 1 or args.poll_seconds < 1 or args.max_failures < 1:
+    if (args.max_jobs_per_pass < 1 or args.poll_seconds < 1 or
+            args.max_failures < 1 or args.aggregate_every < 1):
         p.error("Job and polling budgets must be positive")
     output = args.output_dir.resolve()
     if args.action == "status":
@@ -339,11 +351,21 @@ def main():
     reuse = existing_index(args.reuse_from, nominal_sha)
     failures = {}
     last_monitor_count = -1
+    last_aggregate_completed = 0
+    completed_queue = ((p3root / "queue_completion.json").is_file() and
+                       core.read(p3root / "queue_completion.json").get("status") == "PASS")
+    cached_catalog = None
     while True:
         if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != revision:
             raise RuntimeError("Evaluation revision changed during execution")
-        jobs, waiting, monitor = core.evaluation_jobs(p3root, queue, nominal_sha, nominal_bank, shifted_bank)
-        jobs = core.frozen_jobs(queue, nominal_model, nominal_sha) + jobs
+        if cached_catalog is None:
+            jobs, waiting, monitor = core.evaluation_jobs(
+                p3root, queue, nominal_sha, nominal_bank, shifted_bank)
+            jobs = core.frozen_jobs(queue, nominal_model, nominal_sha) + jobs
+            if completed_queue:
+                cached_catalog = jobs, waiting, monitor
+        else:
+            jobs, waiting, monitor = cached_catalog
         unique = {job["job_id"]: job for job in jobs}
         baseline_missing = []
         for job in unique.values():
@@ -354,7 +376,7 @@ def main():
                 baseline_missing.append(job["job_id"])
             else:
                 atomic_json(result_path(output, job), prior)
-        pending = [job for job in unique.values() if job["experiment"] != "frozen" and
+        pending = [job for job in unique.values() if
                    not valid_result(result_path(output, job), job) and
                    job["job_id"] not in failures]
         state = dict(launcher_pid=os.getpid(), revision=revision, p3_revision=queue["revision"],
@@ -383,8 +405,6 @@ def main():
         def progress(active=None, wait_gpu=None):
             state["active_job"] = active
             state["waiting_gpu"] = wait_gpu
-            state["completed_jobs"] = sum(valid_result(result_path(output, item), item)
-                                          for item in unique.values())
             state["pending_jobs"] = len(unique) - state["completed_jobs"] - len(
                 set(failures) & set(unique))
             state["failures"] = failures
@@ -405,6 +425,7 @@ def main():
             if prior is not None:
                 atomic_json(path, prior)
                 completed_this_pass += 1
+                state["completed_jobs"] += 1
                 print(f'REUSED {job["metric"]} {job["run_id"]} {job["environment_steps"]}', flush=True)
                 progress()
                 continue
@@ -424,6 +445,7 @@ def main():
                     raw = prediction_job(job, nominal, horizons=[1, 3], start_stride=100)
                 atomic_json(path, raw)
                 completed_this_pass += 1
+                state["completed_jobs"] += 1
                 print(f'PASS {job["metric"]} {job["run_id"]} {job["environment_steps"]} '
                       f'gpu={args.gpu} job={job["job_id"]}', flush=True)
                 torch.cuda.empty_cache()
@@ -433,10 +455,14 @@ def main():
             progress()
             if len(failures) >= args.max_failures:
                 raise RuntimeError("P4-A stopped after repeated evaluation failures")
-        if completed_this_pass or len(monitor) != last_monitor_count or not (
-                output / "tables/control_metrics.csv").exists():
+        if (state["completed_jobs"] - last_aggregate_completed >= args.aggregate_every or
+                len(monitor) != last_monitor_count or
+                not (output / "tables/control_metrics.csv").exists() or
+                (completed_queue and not waiting and not pending[args.max_jobs_per_pass:]
+                 and completed_this_pass == len(pending))):
             print(json.dumps(aggregate(output, p3root, queue, nominal_sha, jobs, monitor)), flush=True)
             last_monitor_count = len(monitor)
+            last_aggregate_completed = state["completed_jobs"]
         if (p3root / "queue_completion.json").is_file() and (
                 core.read(p3root / "queue_completion.json").get("status") == "PASS" and
                 not waiting and not pending):
@@ -446,7 +472,8 @@ def main():
                 raise SystemExit(1)
             print("P4-A EVALUATION COMPLETE", flush=True)
             return
-        time.sleep(args.poll_seconds)
+        if not completed_this_pass or not completed_queue:
+            time.sleep(args.poll_seconds)
 
 
 if __name__ == "__main__":

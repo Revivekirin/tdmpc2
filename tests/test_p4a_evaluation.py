@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tdmpc2"))
@@ -18,6 +19,25 @@ TASK = dict(experiment="e2-shifted", method="D1-Adam", parameter="torso_mass",
 
 
 class P4AEvaluationTests(unittest.TestCase):
+    def test_completed_queue_reuses_online_curve_without_reading_training_logs(self):
+        source = Path(__file__).resolve().parents[1] / "scripts/evaluate_p4a_checkpoints.py"
+        spec = importlib.util.spec_from_file_location("evaluate_p4a_checkpoints", source)
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "output"
+            (root / "queue_completion.json").write_text(json.dumps(dict(status="PASS")))
+            script.write_csv(output / "tables/online_reward.csv", [dict(reward=1)])
+            script.write_csv(output / "tables/online_reward_curve.csv", [dict(
+                experiment="e2-shifted", method="D1-Adam", radius=0.0,
+                parameter="torso_mass", severity=1.5, environment_steps=100,
+                optimizer_steps=3, mean_reward=2.5, seed_count=3)])
+            with patch.object(script, "online_rows", side_effect=AssertionError("reread")):
+                points = script.write_online(output, root, dict(tasks=[]), "sha")
+            self.assertEqual(points[0]["mean_reward"], 2.5)
+            self.assertEqual(points[0]["environment_steps"], 100)
+
     def test_aggregate_writes_measured_control_table_and_figure(self):
         source = Path(__file__).resolve().parents[1] / "scripts/evaluate_p4a_checkpoints.py"
         spec = importlib.util.spec_from_file_location("evaluate_p4a_checkpoints", source)
