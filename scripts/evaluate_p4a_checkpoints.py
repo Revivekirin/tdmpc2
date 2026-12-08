@@ -247,8 +247,10 @@ def aggregate(output, p3root, queue, nominal_sha, jobs, monitor):
          "Mean latent MSE", zero=True)
     plot(pred_points, "prediction-optimizer-", "Prediction MSE by optimizer steps",
          "Mean latent MSE", x="optimizer_steps", x_label="Dynamics optimizer steps", zero=True)
-    reward_points = [dict(row, evaluation_environment=f'{row["experiment"]}/{row["parameter"]}-k{row["severity"]:g}',
-                          mean_return=row["mean_reward"]) for row in online]
+    reward_points = [dict(row,
+        method=row["method"] + (f'-r{row["radius"]:g}' if row["experiment"] == "e4-sam-radius" else ""),
+        evaluation_environment=f'{row["experiment"]}/{row["parameter"]}-k{row["severity"]:g}',
+        mean_return=row["mean_reward"]) for row in online]
     plot(reward_points, "online-reward-", "Online reward", "Reward")
     plot(reward_points, "online-reward-optimizer-", "Online reward by optimizer steps",
          "Reward", x="optimizer_steps", x_label="Dynamics optimizer steps")
