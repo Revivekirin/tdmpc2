@@ -48,6 +48,27 @@ def result_path(output, job):
     return output / "raw" / job["metric"] / (job["job_id"] + ".json")
 
 
+def pending_groups(jobs):
+    """Group adjacent fixed-bank trajectories sharing a checkpoint and condition."""
+    index = 0
+    while index < len(jobs):
+        first = jobs[index]
+        if first["metric"] != "prediction":
+            yield [first]
+            index += 1
+            continue
+        key = (first["checkpoint_path"], first["checkpoint_id"],
+               json.dumps(first["environment"], sort_keys=True), first["bank_dir"])
+        end = index + 1
+        while end < len(jobs) and jobs[end]["metric"] == "prediction" and (
+                jobs[end]["checkpoint_path"], jobs[end]["checkpoint_id"],
+                json.dumps(jobs[end]["environment"], sort_keys=True),
+                jobs[end]["bank_dir"]) == key:
+            end += 1
+        yield jobs[index:end]
+        index = end
+
+
 def valid_result(path, job):
     try:
         row = core.read(path)
@@ -284,6 +305,7 @@ def main():
     p.add_argument("--poll-seconds", type=int, default=120)
     p.add_argument("--max-jobs-per-pass", type=int, default=12)
     p.add_argument("--aggregate-every", type=int, default=120)
+    p.add_argument("--stop-after-final-control", action="store_true")
     p.add_argument("--max-failures", type=int, default=3)
     p.add_argument("--verbose-status", action="store_true")
     args = p.parse_args()
@@ -327,6 +349,8 @@ def main():
                  nominal_sha256=nominal_sha, nominal_checkpoint=str(nominal),
                  nominal_bank=str(nominal_bank), shifted_bank=str(shifted_bank),
                  heldout_seeds=list(core.EVAL_SEEDS), milestones=list(core.BUDGETS),
+                 control_scope="final_all_representative_intermediate_v1",
+                 prediction_batch="checkpoint_condition_all_trajectories_v1",
                  horizon=core.HORIZON, discount=core.DISCOUNT,
                  reuse_from=[str(path.resolve()) for path in args.reuse_from])
     output.mkdir(parents=True, exist_ok=True)
@@ -366,7 +390,7 @@ def main():
                 cached_catalog = jobs, waiting, monitor
         else:
             jobs, waiting, monitor = cached_catalog
-        unique = {job["job_id"]: job for job in jobs}
+        unique = {job["job_id"]: job for job in sorted(jobs, key=core.job_priority)}
         baseline_missing = []
         for job in unique.values():
             if job["experiment"] != "frozen" or valid_result(result_path(output, job), job):
@@ -379,10 +403,25 @@ def main():
         pending = [job for job in unique.values() if
                    not valid_result(result_path(output, job), job) and
                    job["job_id"] not in failures]
+        completed_ids = {job["job_id"] for job in unique.values()
+                         if valid_result(result_path(output, job), job)}
         state = dict(launcher_pid=os.getpid(), revision=revision, p3_revision=queue["revision"],
                      registered_runs=len(queue["tasks"]), available_jobs=len(unique),
-                     completed_jobs=sum(valid_result(result_path(output, item), item)
-                                        for item in unique.values()),
+                     completed_jobs=len(completed_ids),
+                     control_target=sum(job["metric"] == "control" for job in unique.values()),
+                     control_completed=sum(job["metric"] == "control" and job["job_id"] in completed_ids
+                                           for job in unique.values()),
+                     final_control_target=sum(job["metric"] == "control" and
+                                              job["environment_steps"] in (0, 10000)
+                                              for job in unique.values()),
+                     final_control_completed=sum(job["metric"] == "control" and
+                                                 job["environment_steps"] in (0, 10000) and
+                                                 job["job_id"] in completed_ids
+                                                 for job in unique.values()),
+                     prediction_target=sum(job["metric"] == "prediction" for job in unique.values()),
+                     prediction_completed=sum(job["metric"] == "prediction" and
+                                              job["job_id"] in completed_ids
+                                              for job in unique.values()),
                      waiting_runs=len({row["run_id"] for row in waiting}),
                      waiting_checkpoints=waiting, pending_jobs=len(pending), failures=failures,
                      frozen_baseline_unavailable=baseline_missing,
@@ -411,23 +450,39 @@ def main():
             state["updated_at"] = time.time()
             atomic_json(output / "state.json", state)
 
-        for job in pending[:args.max_jobs_per_pass]:
-            progress(active=dict(job_id=job["job_id"], metric=job["metric"],
-                                 run_id=job["run_id"], environment_steps=job["environment_steps"]))
-            path = result_path(output, job)
-            if path.exists() and not valid_result(path, job):
-                failures[job["job_id"]] = "EXISTING_RAW_IDENTITY_MISMATCH"
-                progress()
-                if len(failures) >= args.max_failures:
-                    raise RuntimeError("P4-A stopped after repeated evaluation failures")
-                continue
-            prior = reused_result(job, reuse)
-            if prior is not None:
-                atomic_json(path, prior)
-                completed_this_pass += 1
-                state["completed_jobs"] += 1
-                print(f'REUSED {job["metric"]} {job["run_id"]} {job["environment_steps"]}', flush=True)
-                progress()
+        def mark_completed(job):
+            nonlocal completed_this_pass
+            completed_this_pass += 1
+            state["completed_jobs"] += 1
+            state[job["metric"] + "_completed"] += 1
+            if job["metric"] == "control" and job["environment_steps"] in (0, 10000):
+                state["final_control_completed"] += 1
+
+        scheduled = ([job for job in pending if job["metric"] == "control" and
+                      job["environment_steps"] in (0, 10000)]
+                     if args.stop_after_final_control else pending)
+        for group in pending_groups(scheduled[:args.max_jobs_per_pass]):
+            first = group[0]
+            progress(active=dict(job_id=first["job_id"], metric=first["metric"],
+                                 run_id=first["run_id"], environment_steps=first["environment_steps"],
+                                 batch_size=len(group)))
+            remaining = []
+            for job in group:
+                path = result_path(output, job)
+                if path.exists() and not valid_result(path, job):
+                    failures[job["job_id"]] = "EXISTING_RAW_IDENTITY_MISMATCH"
+                    continue
+                prior = reused_result(job, reuse)
+                if prior is not None:
+                    atomic_json(path, prior)
+                    mark_completed(job)
+                    print(f'REUSED {job["metric"]} {job["run_id"]} {job["environment_steps"]}', flush=True)
+                else:
+                    remaining.append(job)
+            progress()
+            if len(failures) >= args.max_failures:
+                raise RuntimeError("P4-A stopped after repeated evaluation failures")
+            if not remaining:
                 continue
             available, free, utilization = gpu_available(args.gpu, args.min_free_mib, args.max_util)
             if not available:
@@ -437,32 +492,46 @@ def main():
             try:
                 os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
                 import torch
-                from research.dynamics_shift.checkpoint_control_runner import control_job, prediction_job
-                if job["metric"] == "control":
-                    raw = control_job(job, nominal, horizon=core.HORIZON,
-                                      discount=core.DISCOUNT, deterministic=True)
+                from research.dynamics_shift.checkpoint_control_runner import (
+                    control_job, prediction_job, prediction_jobs_batched)
+                if first["metric"] == "control":
+                    raw_results = [control_job(remaining[0], nominal, horizon=core.HORIZON,
+                                               discount=core.DISCOUNT, deterministic=True)]
+                elif len(remaining) == 1:
+                    raw_results = [prediction_job(remaining[0], nominal,
+                                                  horizons=[1, 3], start_stride=100)]
                 else:
-                    raw = prediction_job(job, nominal, horizons=[1, 3], start_stride=100)
-                atomic_json(path, raw)
-                completed_this_pass += 1
-                state["completed_jobs"] += 1
-                print(f'PASS {job["metric"]} {job["run_id"]} {job["environment_steps"]} '
-                      f'gpu={args.gpu} job={job["job_id"]}', flush=True)
+                    raw_results = prediction_jobs_batched(remaining, nominal,
+                                                           horizons=[1, 3], start_stride=100)
+                for job, raw in zip(remaining, raw_results):
+                    atomic_json(result_path(output, job), raw)
+                    mark_completed(job)
+                    print(f'PASS {job["metric"]} {job["run_id"]} {job["environment_steps"]} '
+                          f'gpu={args.gpu} job={job["job_id"]}', flush=True)
                 torch.cuda.empty_cache()
             except Exception as exc:
-                failures[job["job_id"]] = repr(exc)
-                print(f'FAIL {job["metric"]} {job["run_id"]} {exc!r}', flush=True)
+                for job in remaining:
+                    if not valid_result(result_path(output, job), job):
+                        failures[job["job_id"]] = repr(exc)
+                print(f'FAIL {first["metric"]} {first["run_id"]} {exc!r}', flush=True)
             progress()
             if len(failures) >= args.max_failures:
                 raise RuntimeError("P4-A stopped after repeated evaluation failures")
+        final_stage_done = (args.stop_after_final_control and
+                            state["final_control_completed"] == state["final_control_target"])
         if (state["completed_jobs"] - last_aggregate_completed >= args.aggregate_every or
                 len(monitor) != last_monitor_count or
                 not (output / "tables/control_metrics.csv").exists() or
+                final_stage_done or
                 (completed_queue and not waiting and not pending[args.max_jobs_per_pass:]
                  and completed_this_pass == len(pending))):
             print(json.dumps(aggregate(output, p3root, queue, nominal_sha, jobs, monitor)), flush=True)
             last_monitor_count = len(monitor)
             last_aggregate_completed = state["completed_jobs"]
+        if final_stage_done:
+            print(f'P4-A FINAL CONTROL COMPLETE {state["final_control_completed"]}/'
+                  f'{state["final_control_target"]} remaining_jobs={state["pending_jobs"]}', flush=True)
+            return
         if (p3root / "queue_completion.json").is_file() and (
                 core.read(p3root / "queue_completion.json").get("status") == "PASS" and
                 not waiting and not pending):

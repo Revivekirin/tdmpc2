@@ -127,6 +127,40 @@ def prediction_job(job: dict[str, Any], nominal_checkpoint: Path,
                 bank_condition=bank["condition"], metrics=metrics)
 
 
+def prediction_jobs_batched(jobs: list[dict[str, Any]], nominal_checkpoint: Path, *,
+                            horizons: list[int], start_stride: int) -> list[dict[str, Any]]:
+    """Load one checkpoint once and preserve each bank trajectory's raw identity."""
+    import torch
+    from .evaluation_bank import load_trajectory
+    from .prediction_metrics import latent_horizon_mse_batched
+
+    if not jobs or type(start_stride) is not int or start_stride < 1:
+        raise ValueError("Provide prediction jobs and a positive stride")
+    reference = jobs[0]
+    identity = (reference["checkpoint_path"], reference["checkpoint_id"],
+                reference["environment"], reference["bank_dir"])
+    if any(job["metric"] != "prediction" or
+           (job["checkpoint_path"], job["checkpoint_id"], job["environment"],
+            job["bank_dir"]) != identity for job in jobs):
+        raise ValueError("A prediction batch must share one checkpoint and bank condition")
+    banks = [load_trajectory(Path(job["bank_dir"]), dict(
+        file=job["bank_file"], sha256=job["bank_sha256"],
+        seed=job["evaluation_seed"], condition=job["environment"])) for job in jobs]
+    agent = load_agent(Path(reference["checkpoint_path"]), nominal_checkpoint)
+    before = _state_digest(agent.model.state_dict())
+    trajectories = [(torch.as_tensor(bank["observations"], dtype=torch.float32, device=agent.device),
+                     torch.as_tensor(bank["actions"], dtype=torch.float32, device=agent.device))
+                    for bank in banks]
+    metrics = latent_horizon_mse_batched(agent.model, trajectories,
+                                          start_stride=start_stride, horizons=horizons)
+    if _state_digest(agent.model.state_dict()) != before:
+        raise AssertionError("Model changed during batched fixed-bank prediction evaluation")
+    return [dict(job_id=job["job_id"], checkpoint_id=job["checkpoint_id"],
+                 bank_sha256=bank["bank_sha256"], bank_seed=bank["seed"],
+                 bank_condition=bank["condition"], metrics=rows)
+            for job, bank, rows in zip(jobs, banks, metrics)]
+
+
 def geometry_job(job: dict[str, Any], nominal_checkpoint: Path, *,
                  radii: list[float], directions: int,
                  lanczos_iterations: int) -> dict[str, Any]:

@@ -14,6 +14,27 @@ BUDGETS = (3000, 5000, 10000)
 EVAL_SEEDS = (43000001, 43000002, 43000003)
 HORIZON = 1000
 DISCOUNT = 0.995
+REPRESENTATIVE_SHIFTS = {("torso_mass", 1.5), ("bthigh_damping", 0.5)}
+
+
+def control_budgets(task):
+    """Keep every final control comparison and representative trajectories."""
+    if task["experiment"] == "e3-nominal" or (
+            task["experiment"] == "e2-shifted" and
+            (task["parameter"], task["severity"]) in REPRESENTATIVE_SHIFTS):
+        return BUDGETS
+    return (10000,)
+
+
+def job_priority(job):
+    """Complete final control before intermediate control and prediction."""
+    if job["metric"] == "control":
+        priority = 0 if job["environment_steps"] in (0, 10000) else 1
+    else:
+        priority = 2
+    return (priority, job["experiment"], job["parameter"], job["severity"],
+            job["method"], job["adaptation_seed"], job["environment_steps"],
+            json.dumps(job["environment"], sort_keys=True), job["evaluation_seed"])
 
 
 def digest(value):
@@ -186,13 +207,14 @@ def evaluation_jobs(root, queue, nominal_sha, nominal_bank, shifted_bank):
                         environment_steps=budget, optimizer_steps=steps[budget],
                         checkpoint_path=str(snapshot), snapshot_sha256=snapshot_sha,
                         checkpoint_id=snapshot_sha)
-            for condition in conditions(task):
-                for seed in EVAL_SEEDS:
-                    identity = dict(snapshot_sha256=snapshot_sha, metric="control",
-                                    environment=condition, evaluation_seed=seed,
-                                    horizon=HORIZON, discount=DISCOUNT, deterministic=True)
-                    jobs.append(dict(base, metric="control", environment=condition,
-                                     evaluation_seed=seed, job_id=digest(identity)))
+            if budget in control_budgets(task):
+                for condition in conditions(task):
+                    for seed in EVAL_SEEDS:
+                        identity = dict(snapshot_sha256=snapshot_sha, metric="control",
+                                        environment=condition, evaluation_seed=seed,
+                                        horizon=HORIZON, discount=DISCOUNT, deterministic=True)
+                        jobs.append(dict(base, metric="control", environment=condition,
+                                         evaluation_seed=seed, job_id=digest(identity)))
             rows = monitor_rows(child, task, budget, snapshot_sha, steps[budget])
             monitor.extend(rows)
             for condition in conditions(task):

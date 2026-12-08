@@ -19,6 +19,41 @@ TASK = dict(experiment="e2-shifted", method="D1-Adam", parameter="torso_mass",
 
 
 class P4AEvaluationTests(unittest.TestCase):
+    def test_prediction_pending_groups_share_one_checkpoint_and_condition(self):
+        source = Path(__file__).resolve().parents[1] / "scripts/evaluate_p4a_checkpoints.py"
+        spec = importlib.util.spec_from_file_location("evaluate_p4a_checkpoints", source)
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        base = dict(metric="prediction", checkpoint_path="snapshot.pt",
+                    checkpoint_id="sha", environment=dict(mode="fixed"), bank_dir="bank")
+        jobs = [dict(base, job_id=str(index)) for index in range(20)]
+        jobs.append(dict(base, job_id="next", checkpoint_id="other-sha"))
+        self.assertEqual([len(group) for group in script.pending_groups(jobs)], [20, 1])
+
+    def test_reduced_control_scope_has_requested_job_counts(self):
+        queue_path = (Path(__file__).resolve().parents[1] /
+                      "results/nsgym/analysis/p4a-migrate-20261208-v1/e234-v3/queue.json")
+        if not queue_path.is_file():
+            self.skipTest("Transferred P3 queue is not available")
+        tasks = json.loads(queue_path.read_text())["tasks"]
+        final = sum(len(p4.conditions(task)) * len(p4.EVAL_SEEDS) for task in tasks)
+        selected = sum(len(p4.control_budgets(task)) * len(p4.conditions(task)) *
+                       len(p4.EVAL_SEEDS) for task in tasks)
+        frozen = 33
+        self.assertEqual((final + frozen, selected + frozen), (1833, 2841))
+        self.assertEqual(p4.control_budgets(dict(TASK, experiment="e4-sam-radius")), (10000,))
+        self.assertEqual(p4.control_budgets(dict(TASK, severity=0.75)), (10000,))
+
+    def test_priority_places_final_control_before_prediction_and_intermediate(self):
+        base = dict(experiment="e2-shifted", parameter="torso_mass", severity=1.5,
+                    method="D1-Adam", adaptation_seed=42000001,
+                    environment=dict(mode="nominal"), evaluation_seed=43000001)
+        jobs = [dict(base, metric="prediction", environment_steps=10000),
+                dict(base, metric="control", environment_steps=3000),
+                dict(base, metric="control", environment_steps=10000)]
+        self.assertEqual([job["environment_steps"] for job in sorted(jobs, key=p4.job_priority)],
+                         [10000, 3000, 10000])
+
     def test_completed_queue_reuses_online_curve_without_reading_training_logs(self):
         source = Path(__file__).resolve().parents[1] / "scripts/evaluate_p4a_checkpoints.py"
         spec = importlib.util.spec_from_file_location("evaluate_p4a_checkpoints", source)
