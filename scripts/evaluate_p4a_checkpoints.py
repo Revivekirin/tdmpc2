@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import csv
 import fcntl
 import json
@@ -274,12 +274,19 @@ def main():
     p.add_argument("--poll-seconds", type=int, default=120)
     p.add_argument("--max-jobs-per-pass", type=int, default=12)
     p.add_argument("--max-failures", type=int, default=3)
+    p.add_argument("--verbose-status", action="store_true")
     args = p.parse_args()
     if args.max_jobs_per_pass < 1 or args.poll_seconds < 1 or args.max_failures < 1:
         p.error("Job and polling budgets must be positive")
     output = args.output_dir.resolve()
     if args.action == "status":
-        print(json.dumps(core.read(output / "state.json"), indent=2))
+        state = core.read(output / "state.json")
+        if not args.verbose_status:
+            state["waiting_reasons"] = dict(Counter(
+                row["reason"] for row in state.pop("waiting_checkpoints", [])))
+            state["frozen_baseline_unavailable_count"] = len(
+                state.pop("frozen_baseline_unavailable", []))
+        print(json.dumps(state, indent=2))
         return
     p3root = args.p3_root.resolve(strict=True)
     queue_path = p3root / "queue.json"
