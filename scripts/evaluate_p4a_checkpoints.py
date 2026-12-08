@@ -379,6 +379,8 @@ def main():
     completed_queue = ((p3root / "queue_completion.json").is_file() and
                        core.read(p3root / "queue_completion.json").get("status") == "PASS")
     cached_catalog = None
+    launcher_started = time.time()
+    completed_at_start = None
     while True:
         if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != revision:
             raise RuntimeError("Evaluation revision changed during execution")
@@ -405,6 +407,8 @@ def main():
                    job["job_id"] not in failures]
         completed_ids = {job["job_id"] for job in unique.values()
                          if valid_result(result_path(output, job), job)}
+        if completed_at_start is None:
+            completed_at_start = len(completed_ids)
         state = dict(launcher_pid=os.getpid(), revision=revision, p3_revision=queue["revision"],
                      registered_runs=len(queue["tasks"]), available_jobs=len(unique),
                      completed_jobs=len(completed_ids),
@@ -422,6 +426,8 @@ def main():
                      prediction_completed=sum(job["metric"] == "prediction" and
                                               job["job_id"] in completed_ids
                                               for job in unique.values()),
+                     completed_at_start=completed_at_start,
+                     launcher_started_at=launcher_started,
                      waiting_runs=len({row["run_id"] for row in waiting}),
                      waiting_checkpoints=waiting, pending_jobs=len(pending), failures=failures,
                      frozen_baseline_unavailable=baseline_missing,
@@ -448,6 +454,11 @@ def main():
                 set(failures) & set(unique))
             state["failures"] = failures
             state["updated_at"] = time.time()
+            elapsed = state["updated_at"] - launcher_started
+            state["elapsed_seconds"] = elapsed
+            state["throughput_jobs_per_hour"] = (
+                3600 * (state["completed_jobs"] - completed_at_start) / elapsed
+                if elapsed > 0 else 0.0)
             atomic_json(output / "state.json", state)
 
         def mark_completed(job):
@@ -490,6 +501,7 @@ def main():
                 progress(wait_gpu=dict(gpu=args.gpu, free_mib=free, utilization_percent=utilization))
                 break
             try:
+                job_started = time.perf_counter()
                 os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
                 import torch
                 from research.dynamics_shift.checkpoint_control_runner import (
@@ -503,7 +515,10 @@ def main():
                 else:
                     raw_results = prediction_jobs_batched(remaining, nominal,
                                                            horizons=[1, 3], start_stride=100)
+                duration = time.perf_counter() - job_started
                 for job, raw in zip(remaining, raw_results):
+                    raw["evaluation_batch_runtime_seconds"] = duration
+                    raw["evaluation_batch_size"] = len(remaining)
                     atomic_json(result_path(output, job), raw)
                     mark_completed(job)
                     print(f'PASS {job["metric"]} {job["run_id"]} {job["environment_steps"]} '

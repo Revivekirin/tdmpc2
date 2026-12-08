@@ -57,6 +57,8 @@ def latent_horizon_mse_batched(model, trajectories: Iterable[tuple[torch.Tensor,
                 observations.shape[0] != actions.shape[0] + 1 or
                 observations.device != actions.device):
             raise ValueError("Expected matching observations and actions on one device")
+        if len(actions) < requested[-1]:
+            raise ValueError("Prediction horizon exceeds a bank trajectory")
         positions.extend((index, start) for start in
                          range(0, len(actions) - requested[-1] + 1, start_stride))
     if not positions:
