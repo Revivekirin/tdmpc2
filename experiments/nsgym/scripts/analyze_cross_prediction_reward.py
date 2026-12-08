@@ -100,6 +100,9 @@ def merge(output: Path) -> tuple[list[dict], int]:
         bank = banks[(coverage["evaluation_family"], float(coverage["evaluation_severity"]),
                       int(coverage["evaluation_seed"]))]
         row = {field: coverage.get(field, "") for field in FIELDS}
+        row["training_severity"] = model["training_severity"] or "1.0"
+        if row["method"] == "Frozen":
+            row["adaptation_seed"] = "none"
         row["prediction_status"] = row["reward_status"] = "NOT_RUN"
         row["control_status"] = "REUSED_VERIFIED" if c else "NOT_EVALUATED"
         row.update(checkpoint_sha256=model["snapshot_sha256"], bank_sha256=bank["sha256"])
@@ -277,6 +280,44 @@ def plot_paired_prediction(comparisons: list[dict], output: Path) -> None:
     plt.close(fig)
 
 
+def plot_absolute_prediction(summary: list[dict], metric: str, output: Path) -> None:
+    """Show Adam and SAM MSE directly on each matched physical evaluation bank."""
+    lookup = {(r["method"], r["training_family"], r["evaluation_family"],
+               float(r["evaluation_severity"])): r for r in summary}
+    fig, axes = plt.subplots(2, 2, figsize=(12.5, 8), constrained_layout=True)
+    colors = {"D": "#2166ac", "DQ": "#b35806"}
+    for i, train in enumerate(FAMILIES):
+        for j, evaluation in enumerate(FAMILIES):
+            ax = axes[i, j]
+            frozen = [lookup[("Frozen", "nominal", evaluation, s)] for s in SEVERITIES]
+            ax.plot(SEVERITIES, [float(r[metric]) * 1e3 for r in frozen],
+                    color="#555555", linestyle=":", marker="x", label="Frozen")
+            for arm in ("D", "DQ"):
+                for optimizer, linestyle, marker in (("Adam", "-", "o"),
+                                                     ("SAM", "--", "s")):
+                    method = f"{arm}-{optimizer}"
+                    selected = [lookup[(method, train, evaluation, s)] for s in SEVERITIES]
+                    if any(r[metric] == "" for r in selected):
+                        raise ValueError(f"Incomplete absolute MSE curve: {method}")
+                    ax.plot(SEVERITIES, [float(r[metric]) * 1e3 for r in selected],
+                            color=colors[arm], linestyle=linestyle, marker=marker,
+                            linewidth=1.8, markersize=5, label=method)
+            ax.set_title(f"Train {train.replace('_', ' ')} ×1.5  →  "
+                         f"evaluate {evaluation.replace('_', ' ')}")
+            ax.set_xticks(SEVERITIES, [f"×{s:g}" for s in SEVERITIES])
+            ax.set_xlabel("Evaluation physics")
+            ax.set_ylabel(f"{metric[:2].upper()} latent MSE (×10⁻³)")
+            ax.set_ylim(bottom=0)
+            ax.grid(axis="y", alpha=.25)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncol=5, frameon=False)
+    fig.suptitle("Absolute prediction error on matched frozen-policy banks "
+                 "(three adaptation seeds; panel-specific y scales)", fontsize=12)
+    fig.savefig(output.with_suffix(".png"), dpi=210)
+    fig.savefig(output.with_suffix(".pdf"))
+    plt.close(fig)
+
+
 def plot_prediction_control(summary: list[dict], output: Path) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.8), constrained_layout=True)
     colors = {"D-Adam": "#2271b2", "D-SAM": "#ba4938",
@@ -334,6 +375,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path(
         "results/nsgym/cross-dynamics-prediction-reward-control-v1"))
     parser.add_argument("--analysis-name", default="analysis")
+    parser.add_argument("--no-promote", action="store_true",
+                        help="Keep original root tables, figures, and manifest intact")
     args = parser.parse_args()
     root = args.output.resolve()
     rows, completed = merge(root)
@@ -349,7 +392,8 @@ def main() -> None:
     coverage_fields = ("method", "training_family", "adaptation_seed",
                        "evaluation_family", "evaluation_severity", "evaluation_seed",
                        "prediction_status", "reward_status", "control_status")
-    write(root / "evaluation_coverage.csv", rows, coverage_fields)
+    if not args.no_promote:
+        write(root / "evaluation_coverage.csv", rows, coverage_fields)
     measured = [r for r in rows if r["prediction_status"] == "MEASURED"]
     write(result / "raw_prediction.csv", measured,
           [*FIELDS[:9], "h1_mse", "h3_mse", "h1_transitions", "h3_windows"])
@@ -378,6 +422,8 @@ def main() -> None:
             plot_matrix(summary, metric, figures / name,
                         metric.replace("_", " ").upper(), relative=name.endswith("vs_frozen"))
         plot_paired_prediction(comparisons, figures / "04_paired_sam_minus_adam_prediction")
+        plot_absolute_prediction(summary, "h1_mse", figures / "10_absolute_h1_mse")
+        plot_absolute_prediction(summary, "h3_mse", figures / "11_absolute_h3_mse")
         plot_prediction_control(summary, figures / "08_prediction_vs_control")
         plot_nominal_retention(summary, figures / "09_nominal_retention")
     manifest = {"status": "PASS" if completed == 25 else "PARTIAL",
@@ -454,22 +500,23 @@ def main() -> None:
         "```",
     ]
     (result / "ANALYSIS.md").write_text("\n".join(report) + "\n")
-    for name in ("raw_prediction.csv", "raw_reward_prediction.csv", "unified_metrics.csv",
-                 "condition_summary.csv", "paired_sam_adam.csv", "frozen_relative.csv"):
-        shutil.copy2(result / name, root / name)
-    root_figures = root / "figures"
-    root_figures.mkdir(exist_ok=True)
-    for source in figures.iterdir():
-        shutil.copy2(source, root_figures / source.name)
-    shutil.copy2(result / "ANALYSIS.md", root / "ANALYSIS.md")
-    root_manifest = json.loads((root / "manifest.json").read_text())
-    root_manifest.update(overall_status=manifest["status"],
-                         prediction_status="MEASURED" if completed == 25 else "NOT_RUN",
-                         reward_status="MEASURED" if completed == 25 else "NOT_RUN",
-                         completed_checkpoints=completed,
-                         measured_model_bank_rows=len(measured),
-                         analysis_directory=result.name)
-    (root / "manifest.json").write_text(json.dumps(root_manifest, indent=2) + "\n")
+    if not args.no_promote:
+        for name in ("raw_prediction.csv", "raw_reward_prediction.csv", "unified_metrics.csv",
+                     "condition_summary.csv", "paired_sam_adam.csv", "frozen_relative.csv"):
+            shutil.copy2(result / name, root / name)
+        root_figures = root / "figures"
+        root_figures.mkdir(exist_ok=True)
+        for source in figures.iterdir():
+            shutil.copy2(source, root_figures / source.name)
+        shutil.copy2(result / "ANALYSIS.md", root / "ANALYSIS.md")
+        root_manifest = json.loads((root / "manifest.json").read_text())
+        root_manifest.update(overall_status=manifest["status"],
+                             prediction_status="MEASURED" if completed == 25 else "NOT_RUN",
+                             reward_status="MEASURED" if completed == 25 else "NOT_RUN",
+                             completed_checkpoints=completed,
+                             measured_model_bank_rows=len(measured),
+                             analysis_directory=result.name)
+        (root / "manifest.json").write_text(json.dumps(root_manifest, indent=2) + "\n")
     print(f"{manifest['status']} {completed}/25 checkpoints, {len(measured)}/4000 bank rows")
 
 
