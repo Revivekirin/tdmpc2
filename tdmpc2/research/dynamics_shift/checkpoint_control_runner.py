@@ -161,6 +161,56 @@ def prediction_jobs_batched(jobs: list[dict[str, Any]], nominal_checkpoint: Path
             for job, bank, rows in zip(jobs, banks, metrics)]
 
 
+def error_propagation_job(job: dict[str, Any], nominal_checkpoint: Path, *,
+                          start_stride: int, jacobian_iterations: int) -> dict[str, Any]:
+    """Compare autoregressive and teacher-forced dynamics on one fixed trajectory."""
+    import time
+    import torch
+    from .error_propagation import (HORIZONS, propagation_rows,
+                                    sampled_jacobian_spectral_norm)
+    from .evaluation_bank import load_trajectory
+
+    started = time.perf_counter()
+    bank = load_trajectory(Path(job["bank_dir"]), dict(
+        file=job["bank_file"], sha256=job["bank_sha256"],
+        seed=job["bank_seed"], condition=job["bank_condition"]))
+    agent = load_agent(Path(job["checkpoint_path"]), nominal_checkpoint)
+    before = _state_digest(agent.model.state_dict())
+    observations = torch.as_tensor(bank["observations"], dtype=torch.float32,
+                                   device=agent.device)
+    actions = torch.as_tensor(bank["actions"], dtype=torch.float32, device=agent.device)
+    starts = list(range(0, len(actions) - max(HORIZONS) + 1, start_stride))
+    if not starts:
+        raise ValueError("Fixed bank is shorter than the maximum prediction horizon")
+    with torch.no_grad():
+        true_latents = torch.cat([
+            agent.model.encode(observations[index:index + 256], None)
+            for index in range(0, len(observations), 256)]).detach()
+    rows = propagation_rows(agent.model, true_latents, actions, starts,
+                            max_horizon=max(HORIZONS))
+    jacobian = [dict(start=start, sampled_jacobian_spectral_norm=
+                     sampled_jacobian_spectral_norm(
+                         agent.model, true_latents[start:start + 1],
+                         actions[start:start + 1], iterations=jacobian_iterations,
+                         seed=job["bank_seed"] + start))
+                for start in starts]
+    sampled_k = max(row["sampled_jacobian_spectral_norm"] for row in jacobian)
+    for row in rows:
+        slack = (row["teacher_forced_l2"] + sampled_k * row["previous_error_l2"]
+                 - row["rollout_error_l2"])
+        row["sampled_k_bound_slack"] = slack
+        row["sampled_k_bound_violated"] = slack < -1e-5
+    if _state_digest(agent.model.state_dict()) != before:
+        raise AssertionError("Model changed during propagation evaluation")
+    return dict(job_id=job["job_id"], checkpoint_id=job["checkpoint_id"],
+                bank_sha256=bank["bank_sha256"], bank_seed=bank["seed"],
+                bank_condition=bank["condition"], horizons=list(HORIZONS),
+                start_stride=start_stride, jacobian_iterations=jacobian_iterations,
+                sampled_jacobian_is_global_bound=False, sampled_k_max=sampled_k,
+                rows=rows, jacobian=jacobian,
+                duration_seconds=time.perf_counter() - started)
+
+
 def geometry_job(job: dict[str, Any], nominal_checkpoint: Path, *,
                  radii: list[float], directions: int,
                  lanczos_iterations: int) -> dict[str, Any]:
