@@ -13,15 +13,18 @@ This directory is an independent, disposable research evaluation. It does not tr
 
 ## Server execution
 
-Run from a clean, fixed revision on the A6000 server. The user operates the remote server. Paths are explicit arguments; outputs go to a new directory. Replace the P3 and bank roots if their local mount differs.
+Run from a clean, fixed revision on the A6000 server. The user operates the remote server. Paths are explicit arguments; outputs go to a new directory. Replace the P3 and bank roots if their local mount differs. The E02 profile CSV must already be present at the path given below; copying it is a separate input-transfer step.
 
 ```bash
-cd /nfs6/jhkim/repos/tdmcp2-p4a-v2
+cd /nfs6/jhkim/repos/tdmcp2
+git fetch origin codex/physical-parameter-equivalence
+git worktree add --detach /nfs6/jhkim/repos/tdmcp2-ppe origin/codex/physical-parameter-equivalence
+cd /nfs6/jhkim/repos/tdmcp2-ppe
 git status --short
 git rev-parse HEAD
 
 DATA=/nfs6/jhkim/repos/tdmcp2/results/nsgym/analysis/p4a-migrate-20261208-v1
-OUT=/nfs6/jhkim/physical-parameter-equivalence-v1
+OUT=/nfs6/jhkim/repos/tdmcp2/results/nsgym/analysis/physical-parameter-equivalence-v1
 
 PYTHONPATH="$PWD/tdmpc2" python3 tests/physical_parameter_equivalence/run_probe.py plan \
   --p3-root "$DATA/e234-v3" --reuse-root "$DATA/e234-v2" \
