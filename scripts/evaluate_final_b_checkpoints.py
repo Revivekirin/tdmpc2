@@ -159,6 +159,14 @@ def main():
                               protocol=protocol),indent=2))
         return
     if args.action=="run":
+        if not args.control_csv or not args.control_csv.is_file():
+            parser.error("Final-B requires completed P4-A control_metrics.csv for the radius/return figure")
+        radius_returns=[r for r in core.radius_return_context(args.control_csv)
+                        if r["training_condition"] in ("torso_mass-k1.5","bthigh_damping-k0.5")]
+        if len(radius_returns)!=108 or len({(r["training_condition"],r["method"],
+                                             r["training_radius"],r["adaptation_seed"])
+                                             for r in radius_returns})!=36:
+            parser.error("P4-A radius/return coverage differs from 36 runs × 3 evaluation seeds")
         if os.environ.get("CUDA_VISIBLE_DEVICES")!=str(args.gpu):
             parser.error("Set CUDA_VISIBLE_DEVICES to the same physical GPU as --gpu before launch")
         revision=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()

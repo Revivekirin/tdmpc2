@@ -365,13 +365,15 @@ def paired_contrasts(prediction,geometry):
 def radius_return_context(path):
     rows=[]
     for row in read_csv(path):
-        if row["experiment"] not in ("e2-shifted","e4-sam-radius") or row["method"] not in ("D1-Adam","D1-SAM"):
+        method=("D1-SAM" if row["experiment"]=="e4-sam-radius" and
+                row["method"].startswith("D1-SAM-r") else row["method"])
+        if row["experiment"] not in ("e2-shifted","e4-sam-radius") or method not in ("D1-Adam","D1-SAM"):
             continue
         if row["environment_steps"]!="10000":continue
         environment=json.loads(row["evaluation_environment"])
         if environment.get("mode")!="fixed" or environment.get("parameter")!=row["shift_parameter"] or float(environment.get("severity"))!=float(row["shift_value"]):
             continue
-        rows.append(dict(experiment=row["experiment"],method=row["method"],
+        rows.append(dict(experiment=row["experiment"],method=method,
                          training_condition=condition_label((row["shift_parameter"],float(row["shift_value"]))),
                          adaptation_seed=int(row["adaptation_seed"]),training_radius=float(row["radius"]),
                          evaluation_seed=int(row["evaluation_seed"]),episode_return=float(row["episode_return"])))

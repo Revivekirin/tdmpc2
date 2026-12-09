@@ -9,7 +9,8 @@ from unittest.mock import patch
 import torch
 
 from research.dynamics_shift.final_b_evaluation import (
-    ascent_direction, evaluate_cell, geometry_indices, paired_contrasts)
+    ascent_direction, evaluate_cell, geometry_indices, paired_contrasts,
+    radius_return_context, write_csv)
 from research.dynamics_shift.geometry_metrics import lanczos_top_eigenpair
 
 
@@ -95,6 +96,18 @@ class FinalBGeometryTests(unittest.TestCase):
             self.assertFalse(result["geometry"][0]["s1_below_base"])
             self.assertTrue(all(torch.equal(model.state_dict()[key],value)
                                 for key,value in original.items()))
+
+    def test_e4_return_method_label_normalizes_radius_suffix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"control.csv"
+            write_csv(path,[dict(experiment="e4-sam-radius",method="D1-SAM-r0.001",
+                                 environment_steps="10000",shift_parameter="torso_mass",
+                                 shift_value="1.5",radius="0.001",adaptation_seed="42000001",
+                                 evaluation_environment='{"mode":"fixed","parameter":"torso_mass","severity":1.5}',
+                                 evaluation_seed="43000001",episode_return="1000")])
+            rows=radius_return_context(path)
+            self.assertEqual(len(rows),1)
+            self.assertEqual(rows[0]["method"],"D1-SAM")
 
 
 if __name__=="__main__":
