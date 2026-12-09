@@ -297,7 +297,10 @@ def aggregate(output,cells,raw_path,control_csv,final_b_output):
         for (m,condition,seed),d in lookup.items():
             if m!=method:continue
             q=lookup.get((counterpart,condition,seed))
-            if q is None:raise ValueError("Missing matched DQ checkpoint")
+            if q is None:
+                if complete==len(cells):
+                    raise ValueError("Missing matched DQ checkpoint in completed evaluation")
+                continue
             paired.append(dict(condition=condition,adaptation_seed=seed,d_method=method,dq_method=counterpart,
                                **{f"{metric}_dq_minus_d":q[metric]-d[metric] for metric in
                                   ("a_mae","b_mae","c_mae","planning_mae","heldout_return_mean")}))

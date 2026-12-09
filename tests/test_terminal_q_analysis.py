@@ -124,6 +124,11 @@ class TerminalQTests(unittest.TestCase):
             self.assertEqual(counts["paired_rows"],1)
             self.assertEqual(counts["integrated_rows"],3)
             self.assertEqual(len(tq.read_csv(root/"signed_error_decomposition.csv")),3)
+            (root/"q.json").rename(root/"q.pending")
+            partial=tq.aggregate(root,cells,lambda out,c:Path(out)/f"{c['run_id']}.json",
+                                 root/"control.csv",root)
+            self.assertEqual(partial["completed_cells"],2)
+            self.assertEqual(partial["paired_rows"],0)
 
     def test_existing_bank_has_continuation_rewards(self):
         from research.dynamics_shift.final_c_value import load_bank
