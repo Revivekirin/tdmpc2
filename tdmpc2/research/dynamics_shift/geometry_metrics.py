@@ -84,6 +84,66 @@ def lanczos_extremes(loss: Callable[[], torch.Tensor],
                 iterations=len(alpha))
 
 
+def lanczos_top_eigenpair(loss: Callable[[], torch.Tensor],
+                          parameters: Iterable[torch.nn.Parameter], *,
+                          iterations: int = 20, seed: int = 0,
+                          relative_tolerance: float = 1e-3) -> tuple[dict, torch.Tensor]:
+    """Matrix-free maximum algebraic Ritz pair with residual history.
+
+    The result is a finite-iteration estimate, not a certified eigenvalue.
+    Reorthogonalization and a true final HVP residual guard against a misleading
+    tridiagonal-only convergence claim.
+    """
+    params = _parameters(parameters)
+    if iterations < 1 or relative_tolerance <= 0:
+        raise ValueError("Invalid Lanczos budget or tolerance")
+    size = sum(p.numel() for p in params)
+    generator = torch.Generator(device=params[0].device).manual_seed(seed)
+    q = torch.randn(size, device=params[0].device, dtype=params[0].dtype, generator=generator)
+    q /= q.norm()
+    basis = []
+    alpha = []
+    beta = []
+    history = []
+    candidate = q
+    for iteration in range(min(iterations, size)):
+        z = hvp(loss, params, q)
+        if beta:
+            z = z - beta[-1] * basis[-1]
+        a = torch.dot(q, z)
+        z = z - a * q
+        for old in basis:
+            z = z - torch.dot(old, z) * old
+        basis.append(q)
+        alpha.append(a)
+        b = z.norm()
+        tri = torch.diag(torch.stack(alpha))
+        if beta:
+            side = torch.stack(beta)
+            tri = tri + torch.diag(side, 1) + torch.diag(side, -1)
+        values, vectors = torch.linalg.eigh(tri)
+        lam = values[-1]
+        candidate = sum((vectors[k, -1] * basis[k] for k in range(len(basis))),
+                        torch.zeros_like(q))
+        candidate = candidate / candidate.norm()
+        residual_estimate = float(b * vectors[-1, -1].abs())
+        relative = residual_estimate / max(abs(float(lam)), 1e-12)
+        history.append(dict(iteration=iteration + 1, maximum_ritz=float(lam),
+                            residual_estimate=residual_estimate,
+                            relative_residual_estimate=relative))
+        if b <= 1e-10 or relative <= relative_tolerance:
+            break
+        beta.append(b)
+        q = z / b
+    true_residual = float((hvp(loss, params, candidate) - lam * candidate).norm())
+    relative_true = true_residual / max(abs(float(lam)), 1e-12)
+    return (dict(maximum_algebraic_eigenvalue=float(lam),
+                 maximum_positive_eigenvalue=max(0.0, float(lam)),
+                 residual_l2=true_residual, relative_residual=relative_true,
+                 iterations=len(history), converged=relative_true <= relative_tolerance,
+                 history=history), candidate.detach())
+
+
 @contextmanager
 def temporary_perturbation(parameters: Iterable[torch.nn.Parameter], delta: torch.Tensor):
     params = list(parameters)
