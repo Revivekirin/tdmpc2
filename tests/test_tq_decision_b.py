@@ -18,6 +18,16 @@ from research.dynamics_shift import final_b_evaluation as fb
 
 
 class TestTerminalQDecision(unittest.TestCase):
+    def test_control_row_uses_evaluator_seed_once(self):
+        from evaluate_terminal_q_validation_b import control_record
+        cell=dict(method="DQ1-Adam",adaptation_seed=42000001)
+        result=dict(evaluation_seed=43000001,episode_return=12.,episode_length=1000)
+        row=control_record(cell,"torso_mass-k1.5",43000001,"adapted_critic","sha",result)
+        self.assertEqual(row["evaluation_seed"],43000001)
+        self.assertEqual(row["episode_return"],12.)
+        with self.assertRaisesRegex(ValueError,"different evaluation seed"):
+            control_record(cell,"torso_mass-k1.5",43000002,"adapted_critic","sha",result)
+
     def test_common_candidate_set_is_deterministic_and_bounded(self):
         class Model(torch.nn.Module):
             def __init__(self):

@@ -57,6 +57,14 @@ def control_episode(agent,shift,seed):
     finally:env.close()
 
 
+def control_record(cell,label,seed,variant,checkpoint_sha,result):
+    if int(result["evaluation_seed"])!=seed:
+        raise ValueError("Control evaluator returned a different evaluation seed")
+    return dict(condition=label,method=cell["method"],
+        adaptation_seed=cell["adaptation_seed"],variant=variant,
+        checkpoint_sha256=checkpoint_sha,**result)
+
+
 def evaluate_critic_cell(cell,references,nominal_checkpoint,nominal_agent,*,control_seeds=core.EVAL_SEEDS):
     import torch
     agent=load_agent(cell["checkpoint"],nominal_checkpoint)
@@ -72,9 +80,7 @@ def evaluate_critic_cell(cell,references,nominal_checkpoint,nominal_agent,*,cont
         adapted_q_sha=_state_digest(agent.model._Qs.state_dict())
         for seed in control_seeds:
             result=control_episode(agent,cell["shift"],seed)
-            controls.append(dict(condition=label,method=cell["method"],
-                adaptation_seed=cell["adaptation_seed"],evaluation_seed=seed,
-                variant="adapted_critic",checkpoint_sha256=checkpoint_sha,**result))
+            controls.append(control_record(cell,label,seed,"adapted_critic",checkpoint_sha,result))
         original,non_q=core.replace_planner_critic(agent,nominal_agent)
         nominal_q_sha=_state_digest(agent.model._Qs.state_dict())
         try:
@@ -82,9 +88,7 @@ def evaluate_critic_cell(cell,references,nominal_checkpoint,nominal_agent,*,cont
                                     adaptation_seed=cell["adaptation_seed"],variant="nominal_critic")
             for seed in control_seeds:
                 result=control_episode(agent,cell["shift"],seed)
-                controls.append(dict(condition=label,method=cell["method"],
-                    adaptation_seed=cell["adaptation_seed"],evaluation_seed=seed,
-                    variant="nominal_critic",checkpoint_sha256=checkpoint_sha,**result))
+                controls.append(control_record(cell,label,seed,"nominal_critic",checkpoint_sha,result))
         finally:core.restore_planner_critic(agent,original,non_q)
         intervention_check=dict(adapted_q_sha256=adapted_q_sha,
             nominal_q_sha256=nominal_q_sha,
