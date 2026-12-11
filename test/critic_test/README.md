@@ -10,6 +10,8 @@ bash test/critic_test/scripts/run_smoke.sh
 
 This writes `outputs/manifests/repository_audit.json`, `outputs/metrics/implementation_checks.json`, `outputs/reports/phase0_validation.md`, and `outputs/metrics/experiment_status.json`. Static source checks passing do not count as runtime Phase 0 validation. Pilot and full scripts exit with status 2 until Phase 0 passes; they cannot quietly produce empty figures.
 
+The smoke audit probes only two known nominal paths and two known bank-index paths. It does not recursively scan or hash the server's checkpoint tree. For other locations, set `CRITIC_NOMINAL_MODEL` and `CRITIC_BANK_INDEX` to explicit paths. Optionally set `CRITIC_ADAPTED_SNAPSHOTS` to a colon-separated list of exact snapshot paths. `CRITIC_HASH_ASSETS=1` performs SHA-256 only for these selected files; leave it unset for a fast availability check.
+
 ## Measured E01–E03 records
 
 Run the offline analysis only with real, provenance-tagged paired measurements:

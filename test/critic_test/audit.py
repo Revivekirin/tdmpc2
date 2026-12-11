@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -31,6 +32,23 @@ def _config(path):
     return values
 
 
+def _asset(path):
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = ROOT / candidate
+    if not candidate.is_file():
+        return None
+    # Full checkpoint hashing can be requested after the fast smoke. It may
+    # read many gigabytes on a network filesystem.
+    return {"path": str(candidate),
+            "sha256": _hash(candidate) if os.getenv("CRITIC_HASH_ASSETS") == "1" else None,
+            "hash_status": "computed" if os.getenv("CRITIC_HASH_ASSETS") == "1" else "not_run"}
+
+
+def _existing(paths):
+    return [entry for path in paths if (entry := _asset(path)) is not None]
+
+
 def run():
     core = (ROOT/"tdmpc2/tdmpc2.py").read_text()
     model = (ROOT/"tdmpc2/common/world_model.py").read_text()
@@ -50,14 +68,22 @@ def run():
         "termination_mask": "(1-terminated)" in core,
         "policy_gaussian_tanh": "action = mean + eps * log_std.exp()" in model and "math.squash(mean, action, log_prob)" in model,
     }
-    model_files = sorted((ROOT/"results/nsgym").rglob("model.pt"))
-    snapshots = sorted((ROOT/"results/nsgym").rglob("snapshot-*.pt"))
-    bank_indexes = sorted((ROOT/"results/nsgym").rglob("dataset_index.json"))
+    nominal_paths = [os.environ["CRITIC_NOMINAL_MODEL"]] if os.getenv("CRITIC_NOMINAL_MODEL") else [
+        "results/nsgym/tdmpc2-nominal-750k/checkpoint-000750000/model.pt",
+        "results/nsgym/nominal-server4-20261108-nohup-01/checkpoint-000750000/model.pt"]
+    bank_paths = [os.environ["CRITIC_BANK_INDEX"]] if os.getenv("CRITIC_BANK_INDEX") else [
+        "results/nsgym/physical-reference-750k/bank/dataset_index.json",
+        "results/nsgym/physical-reference-750k/nonstationary-fixed/dataset_index.json"]
+    snapshot_paths = [item for item in os.getenv("CRITIC_ADAPTED_SNAPSHOTS", "").split(os.pathsep) if item]
+    model_files = _existing(nominal_paths)
+    snapshots = _existing(snapshot_paths)
+    bank_indexes = _existing(bank_paths)
     dependency_names = ("torch", "numpy", "scipy", "pandas", "matplotlib", "gymnasium", "mujoco", "ns_gym", "pytest", "yaml")
     dependencies = {name: importlib.util.find_spec(name) is not None for name in dependency_names}
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=True).stdout)
-    # Listing hashes only for available assets avoids pretending recorded paths exist.
+    # No recursive results-tree walk. Explicit paths keep smoke bounded even
+    # when the server contains thousands of large checkpoints.
     result = {
         "schema_version": 1, "git_commit": revision, "git_dirty": dirty,
         "source_checks": required,
@@ -83,9 +109,9 @@ def run():
         "adaptation": {name: json.loads((ROOT/f"experiments/nsgym/configs/eight_methods/{name}_10k.json").read_text()) for name in ("d1", "dh", "dq1", "dqh")},
         "seeds": json.loads((ROOT/"experiments/nsgym/configs/evaluation_seed_splits.yaml").read_text()),
         "slurm": [str(p.relative_to(ROOT)) for p in sorted((ROOT/"experiments/nsgym/scripts").glob("*.sbatch"))],
-        "assets": {"model_checkpoints": [{"path": str(p.relative_to(ROOT)), "sha256": _hash(p)} for p in model_files],
-                   "adaptation_snapshots": [{"path": str(p.relative_to(ROOT)), "sha256": _hash(p)} for p in snapshots],
-                   "bank_indexes": [str(p.relative_to(ROOT)) for p in bank_indexes]},
+        "assets": {"model_checkpoints": model_files,
+                   "adaptation_snapshots": snapshots,
+                   "bank_indexes": bank_indexes},
         "dependencies": dependencies,
         "limitations": ["Saved paths mentioned in historical manifests are not local files unless listed in assets.",
                         "Static checks must be followed by runtime parity and simulator snapshot replay on a configured CUDA host."]
