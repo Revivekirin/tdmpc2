@@ -49,7 +49,7 @@ def _save_csv(path, rows):
         writer.writerows(rows)
 
 
-def run(path):
+def run(path, *, output_root=OUT):
     records = _rows(Path(path))
     groups = defaultdict(list)
     for row in records:
@@ -69,7 +69,8 @@ def run(path):
         if all(r.get("candidate_set_id") for r in rows):
             result.update(candidate_ranking(pred, ref, [r["candidate_set_id"] for r in rows]))
         summaries.append(result)
-    metric_root = OUT/"metrics"
+    metric_root = Path(output_root)/"metrics"
+    metric_root.mkdir(parents=True, exist_ok=True)
     _save_csv(metric_root/"nominal_calibration.csv", [r for r in summaries if float(r["shift_ratio"]) == 1])
     _save_csv(metric_root/"output_distribution.csv", summaries)
     # E02 requires explicitly paired identity and reference objective. A
@@ -119,5 +120,6 @@ def run(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--records", required=True, type=Path)
+    parser.add_argument("--output-root", type=Path, default=OUT)
     args = parser.parse_args()
-    print(json.dumps(run(args.records), sort_keys=True))
+    print(json.dumps(run(args.records, output_root=args.output_root), sort_keys=True))

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import random
 import sys
+import tempfile
 
 from ..audit import ROOT
 from ..collect_trajectory_bank import digest
@@ -94,6 +96,17 @@ def replay_planner_prefix(agent, source, observations, actions, *, seed, step, c
 def write_result(path, result):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x") as stream:
-        json.dump(result, stream, indent=2, sort_keys=True, allow_nan=False)
-        stream.write("\n")
+    if path.exists():
+        raise FileExistsError(path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".partial-",
+                                     suffix=".json", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(result, stream, indent=2, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    os.replace(temporary, path)
