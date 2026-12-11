@@ -17,6 +17,12 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(result["bias_mse_fraction"], 1)
         self.assertEqual(result["spearman"], 1)
 
+    def test_two_points_do_not_report_perfect_correlation(self):
+        result = calibration([1, 2], [2, 3])
+        self.assertIsNone(result["pearson"])
+        self.assertIsNone(result["spearman"])
+        self.assertIsNone(result["calibration_slope"])
+
     def test_recovery_undefined_when_shift_does_not_add_error(self):
         self.assertIsNone(shift_recovery(5, 4, 3)["recovery_fraction"])
         self.assertEqual(shift_recovery(1, 3, 2)["recovery_fraction"], 0.5)

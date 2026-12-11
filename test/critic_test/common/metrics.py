@@ -13,6 +13,8 @@ def _paired(predicted, reference):
 
 
 def _corr(a, b):
+    if len(a) < 3:
+        return None
     ma, mb = st.mean(a), st.mean(b)
     aa, bb = [x - ma for x in a], [x - mb for x in b]
     den = math.sqrt(sum(x*x for x in aa) * sum(x*x for x in bb))

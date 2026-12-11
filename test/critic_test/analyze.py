@@ -106,9 +106,12 @@ def run(path):
                                    "adapted_mae": adapted["mae"],
                                    **shift_recovery(baseline["mae"], frozen["mae"], adapted["mae"])})
     _save_csv(metric_root/"shift_discrepancy.csv", shifts)
-    status = {f"E0{i}": "computed" if (i==3 or (i==1 and any(float(r["shift_ratio"])==1 for r in summaries)) or (i==2 and shifts)) else "not_evaluated" for i in (1,2,3)}
+    status = {"E01": "pilot_descriptive" if any(float(r["shift_ratio"]) == 1 for r in summaries) else "not_evaluated",
+              "E02": "pilot_descriptive" if shifts else "not_evaluated",
+              "E03": "partial_descriptive" if summaries else "not_evaluated"}
     (metric_root/"experiment_status.json").write_text(json.dumps({"status": status,
         "limitations": ["Rows are descriptive; condition/adaptation seed is the inference unit.",
+                        "Correlations and calibration regression are undefined for fewer than three paired states.",
                         "E02 comparison requires matched snapshots and reference provenance beyond CSV field equality."]}, indent=2)+"\n")
     return status
 
