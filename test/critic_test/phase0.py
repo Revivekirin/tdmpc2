@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 
 from .audit import OUT, run as audit
@@ -25,7 +26,28 @@ def run():
     for name in ("critic_logits_decoder_parity", "td_target_runtime_parity", "snapshot_trajectory_replay",
                  "cross_condition_snapshot_replay", "reference_objective_alignment", "finite_horizon_vs_bootstrap"):
         checks[name] = {"status": "NOT_RUN", "type": "runtime", "reason": runtime_reason}
-    result = {"phase0_status": "BLOCKED" if blockers else "NOT_RUN", "blockers": blockers,
+    runtime_report = OUT/"metrics/runtime_smoke.json"
+    runtime_accepted = False
+    if runtime_report.is_file() and info["assets"]["model_checkpoints"] and info["assets"]["bank_indexes"]:
+        measured = json.loads(runtime_report.read_text())
+        bank_index = Path(info["assets"]["bank_indexes"][0]["path"])
+        bank_hash = hashlib.sha256(bank_index.read_bytes()).hexdigest()
+        model_path = Path(info["assets"]["model_checkpoints"][0]["path"])
+        model_metadata = json.loads((model_path.parent/"metadata.json").read_text())
+        runtime_accepted = (measured.get("status") == "PASS" and
+                            measured.get("checkpoint_sha256") == model_metadata.get("model_sha256") and
+                            measured.get("bank_index_sha256") == bank_hash and
+                            measured.get("checks", {}).get("td_target_wrapper_parity") == "PASS" and
+                            measured.get("checks", {}).get("fixed_action_seed_replay") == "PASS")
+        if runtime_accepted:
+            checks["td_target_runtime_parity"] = {"status": "PASS", "type": "runtime",
+                                                  "evidence": str(runtime_report)}
+            checks["fixed_action_seed_replay"] = {"status": "PASS", "type": "runtime",
+                                                   "evidence": str(runtime_report)}
+            checks["critic_logits_decoder_parity"] = {"status": "PARTIAL", "type": "runtime",
+                                                      "reason": "Normalized logits and decoded Q were measured; independent decoder parity is pending"}
+    result = {"phase0_status": "BLOCKED" if blockers else "PARTIAL" if runtime_accepted else "NOT_RUN", "blockers": blockers,
+              "runtime_report_accepted": runtime_accepted,
               "checks": checks, "full_experiment_allowed": False}
     metrics = OUT/"metrics/implementation_checks.json"
     report = OUT/"reports/phase0_validation.md"
@@ -35,8 +57,9 @@ def run():
     lines = ["# Phase 0 validation", "", f"Status: **{result['phase0_status']}**", "",
              "## Blockers", ""] + [f"- {item}" for item in blockers]
     lines += ["", "## Static source checks", ""] + [f"- {k}: {v['status']}" for k,v in checks.items() if v["type"]=="static_source"]
-    lines += ["", "## Runtime checks", "", runtime_reason,
-              "No runtime parity, snapshot replay, or objective alignment claim is made.", ""]
+    lines += ["", "## Runtime checks", "", runtime_reason, ""]
+    lines += [f"- {k}: {v['status']}" for k,v in checks.items() if v["type"]=="runtime"]
+    lines += ["", "Arbitrary snapshot restoration and objective alignment remain unverified.", ""]
     report.write_text("\n".join(lines))
     hypotheses = ("Existing nominal critic miscalibration", "Shift-induced value mismatch",
                   "Dominant additive bias", "Bootstrapped target bias",

@@ -72,6 +72,7 @@ def run():
         "results/nsgym/tdmpc2-nominal-750k/checkpoint-000750000/model.pt",
         "results/nsgym/nominal-server4-20261108-nohup-01/checkpoint-000750000/model.pt"]
     bank_paths = [os.environ["CRITIC_BANK_INDEX"]] if os.getenv("CRITIC_BANK_INDEX") else [
+        "test/critic_test/outputs/raw/nominal-bank-smoke/dataset_index.json",
         "results/nsgym/physical-reference-750k/bank/dataset_index.json",
         "results/nsgym/physical-reference-750k/nonstationary-fixed/dataset_index.json"]
     snapshot_paths = [item for item in os.getenv("CRITIC_ADAPTED_SNAPSHOTS", "").split(os.pathsep) if item]
