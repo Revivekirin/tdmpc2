@@ -1,0 +1,7 @@
+{
+  "stage": "pilot",
+  "mc_samples": [4, 16, 32],
+  "conditions": ["nominal", "torso_mass:1.5", "torso_mass:2.0", "bthigh_damping:0.5"],
+  "phase0_required": true,
+  "status": "runtime backend pending"
+}

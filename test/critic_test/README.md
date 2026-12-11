@@ -1,0 +1,28 @@
+# Critic recovery diagnostic
+
+This directory is an independent diagnostic work area. It does not mutate TD-MPC2 core code or historical checkpoints. Current implementation covers a source audit, Phase 0 stage gate, exact-code critic inspection helpers, reference-return arithmetic, and offline E01–E03 descriptive analysis. E04–E08 execution, simulator snapshot replay, training interventions, statistical inference, and paper figures require a validated runtime backend and are **not implemented or run**.
+
+## Local smoke
+
+```bash
+bash test/critic_test/scripts/run_smoke.sh
+```
+
+This writes `outputs/manifests/repository_audit.json`, `outputs/metrics/implementation_checks.json`, `outputs/reports/phase0_validation.md`, and `outputs/metrics/experiment_status.json`. Static source checks passing do not count as runtime Phase 0 validation. Pilot and full scripts exit with status 2 until Phase 0 passes; they cannot quietly produce empty figures.
+
+## Measured E01–E03 records
+
+Run the offline analysis only with real, provenance-tagged paired measurements:
+
+```bash
+python -m test.critic_test.analyze --records /absolute/path/measured_critic_pairs.csv
+python -m test.critic_test.visualization.plot_measured
+```
+
+CSV fields: `experiment_id,condition_id,shift_type,shift_ratio,adaptation_seed,evaluation_seed,trajectory_id,snapshot_id,checkpoint_id,reference_policy,reference_objective,reference_horizon,method,evaluation_mode,q_online,q_reference,checkpoint_sha256,bank_sha256`; optional `candidate_set_id`. `evaluation_mode` is `native` or `matched_state`. The analysis does not collect data. Each output row retains condition, adaptation seed, evaluation seed, reference policy, and objective. E02 matched-state recovery requires equal snapshot ID sets. Even then, provenance and simulator replay must be validated before causal interpretation. Calibration and rank correlations are descriptive. Trajectory windows are not independent statistical replicates.
+
+## Runtime prerequisites and gates
+
+Use the existing NS-Gym/CUDA environment and provide the nominal 750k checkpoint, audited adaptation snapshots, and an indexed evaluation bank. The current checkout contains only historical metadata for these assets. Validate checkpoint hashes, exact Q decoding and TD target parity, simulator state restoration, physics parameters, elapsed step, wrapper and RNG state, planner state, and reference objective before any full run. A frozen-policy or MPC continuation return is not automatically the same objective as the repository TD target. The existing policy entropy coefficient is in the policy loss, not the TD target. Keep finite-horizon and terminal-bootstrap references separate.
+
+The repository's `experiments/nsgym/CHECKPOINT_AUDIT.md` documents server-side checkpoint inventory and existing read-only bank validation commands. The scripts here do not infer a 750k checkpoint from a manifest path or invent missing adaptation milestones. Use the existing Slurm pattern with cluster-specific resource flags after the validation backend is implemented.

@@ -1,0 +1,7 @@
+{
+  "stage": "smoke",
+  "mc_samples": [4],
+  "conditions": ["nominal"],
+  "unit_tests": true,
+  "phase0_required": true
+}
