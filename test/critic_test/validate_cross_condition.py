@@ -4,63 +4,35 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import random
-import sys
 import time
 
-from .audit import ROOT
-from .collect_trajectory_bank import digest
+from .common.validation import (verified_trajectory, load_frozen_agent, make_environment,
+                                replay_planner_prefix, write_result)
 from .validate_snapshot import _elapsed, _restore, _snapshot
 
 
 def run(*, checkpoint, bank, output, step, parameter, severity, continuation_steps):
     import numpy as np
-    import torch
-    sys.path.insert(0, str(ROOT / "tdmpc2"))
-    from envs.nsgym.halfcheetah import HalfCheetah
-    from envs.nsgym.severity import SeverityHalfCheetah
-    from research.dynamics_shift.checkpoint_control_runner import load_agent
-    from research.dynamics_shift.evaluation_bank import bank_index, bank_provenance, load_trajectory
 
     if parameter not in ("torso_mass", "bthigh_damping") or severity <= 0 or severity == 1:
         raise ValueError("Require a nonnominal torso mass or back-thigh damping ratio")
-    checkpoint, bank, output = Path(checkpoint).resolve(strict=True), Path(bank).resolve(strict=True), Path(output)
-    metadata = json.loads((checkpoint / "metadata.json").read_text())
-    model_hash = digest(checkpoint / "model.pt")
-    if model_hash != metadata.get("model_sha256") or bank_provenance(bank)["expected_checkpoint_sha256"] != model_hash:
-        raise ValueError("Checkpoint/bank provenance mismatch")
-    nominal = [r for r in bank_index(bank) if r["condition"].get("schedule") == "nominal"]
-    if len(nominal) != 1:
-        raise ValueError("Expected exactly one nominal trajectory")
-    record = nominal[0]
-    trajectory = load_trajectory(bank, record)
-    actions, observations = trajectory["actions"], trajectory["observations"]
+    data = verified_trajectory(checkpoint, bank, nominal_only=True)
+    checkpoint, record, model_hash = data["checkpoint"], data["record"], data["model_hash"]
+    actions, observations = data["actions"], data["observations"]
     if not 0 < step < len(actions) or continuation_steps < 1 or step + continuation_steps > len(actions):
         raise ValueError("Snapshot/continuation exceeds the measured trajectory")
-    horizon = int(json.loads((bank / "manifest.json").read_text())["horizon"])
-    seed = int(record["seed"])
+    horizon, seed = data["horizon"], data["seed"]
     started = time.perf_counter()
-    agent = load_agent(checkpoint / "model.pt", checkpoint)
-    source = HalfCheetah(mode="nominal", seed=seed, max_episode_steps=horizon)
-    shifted = [SeverityHalfCheetah(parameter=parameter, severity=severity, schedule="fixed",
-                                  seed=seed, max_episode_steps=horizon) for _ in range(2)]
+    agent = load_frozen_agent(checkpoint)
+    source = make_environment(record["condition"], seed, horizon)
+    shifted_condition = {"schedule": "fixed", "parameter": parameter, "severity": severity}
+    shifted = [make_environment(shifted_condition, seed, horizon) for _ in range(2)]
     try:
         source.reset(seed=seed)
         for env in shifted:
             env.reset(seed=seed)
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-        agent._prev_mean.zero_()
-        for i in range(step):
-            planned = agent.act(torch.as_tensor(observations[i], dtype=torch.float32),
-                                t0=i == 0, eval_mode=True).detach().cpu().numpy()
-            if not np.array_equal(np.asarray(planned, dtype=np.float32), actions[i]):
-                raise AssertionError(f"Frozen planner replay mismatch at {i}")
-            source.step(actions[i])
-            for env in shifted:
-                env.step(np.zeros_like(actions[i]))
+        replay_planner_prefix(agent, source, observations, actions, seed=seed,
+                              step=step, companions=shifted)
         snapshot = _snapshot(source, agent)
         for env in shifted:
             expected = env.nominal_value * severity
@@ -98,10 +70,7 @@ def run(*, checkpoint, bank, output, step, parameter, severity, continuation_ste
                          "elapsed_and_wrapper_time": "PASS", "shifted_replay_reproducibility": "PASS",
                          "mc_reference": "NOT_RUN"},
               "runtime_seconds": time.perf_counter()-started}
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x") as stream:
-        json.dump(result, stream, indent=2, sort_keys=True, allow_nan=False)
-        stream.write("\n")
+    write_result(output, result)
     return result
 
 

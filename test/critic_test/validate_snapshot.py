@@ -5,11 +5,10 @@ import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
-import sys
 import time
 
-from .audit import ROOT
-from .collect_trajectory_bank import digest
+from .common.validation import (verified_trajectory, load_frozen_agent, make_environment,
+                                replay_planner_prefix, write_result)
 
 
 def _elapsed(environment):
@@ -70,55 +69,25 @@ def _assert_snapshot_equal(left, right):
 
 def run(*, checkpoint, bank, output, step):
     import numpy as np
-    import torch
-    sys.path.insert(0, str(ROOT / "tdmpc2"))
-    from envs.nsgym.halfcheetah import HalfCheetah
-    from research.dynamics_shift.checkpoint_control_runner import load_agent
-    from research.dynamics_shift.evaluation_bank import bank_index, bank_provenance, load_trajectory
-
-    checkpoint, bank, output = Path(checkpoint).resolve(strict=True), Path(bank).resolve(strict=True), Path(output)
-    metadata = json.loads((checkpoint / "metadata.json").read_text())
-    model_hash = digest(checkpoint / "model.pt")
-    if model_hash != metadata.get("model_sha256") or bank_provenance(bank)["expected_checkpoint_sha256"] != model_hash:
-        raise ValueError("Checkpoint/bank provenance mismatch")
-    records = bank_index(bank)
-    nominal = [record for record in records if record["condition"].get("schedule") == "nominal"]
-    if len(nominal) != 1:
-        raise ValueError("Specify a bank with exactly one nominal trajectory")
-    record = nominal[0]
-    data = load_trajectory(bank, record)
-    actions, observations = data["actions"], data["observations"]
-    with np.load(bank / record["file"], allow_pickle=False) as source:
-        rewards = source["rewards"].copy()
+    data = verified_trajectory(checkpoint, bank, nominal_only=True)
+    checkpoint, record, model_hash = data["checkpoint"], data["record"], data["model_hash"]
+    actions, observations, rewards = data["actions"], data["observations"], data["rewards"]
     if not 0 < step < len(actions)-1:
         raise ValueError("Choose an interior snapshot step")
-    horizon = int(json.loads((bank / "manifest.json").read_text())["horizon"])
-    seed = int(record["seed"])
+    horizon, seed = data["horizon"], data["seed"]
     started = time.perf_counter()
-    agent = load_agent(checkpoint / "model.pt", checkpoint)
+    agent = load_frozen_agent(checkpoint)
 
     def environment():
-        return HalfCheetah(mode="nominal", seed=seed, max_episode_steps=horizon)
+        return make_environment(record["condition"], seed, horizon)
 
     source_env = environment()
     target_env = environment()
     try:
         for env in (source_env, target_env):
             env.reset(seed=seed)
-        # Reproduce the original planner state and RNG from the saved actions.
-        import random
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-        agent._prev_mean.zero_()
-        for i in range(step):
-            planned = agent.act(torch.as_tensor(observations[i], dtype=torch.float32),
-                                t0=i == 0, eval_mode=True).detach().cpu().numpy()
-            if not np.array_equal(np.asarray(planned, dtype=np.float32), actions[i]):
-                raise AssertionError(f"Planner action mismatch at {i}")
-            source_env.step(actions[i])
-            target_env.step(np.zeros_like(actions[i]))
+        replay_planner_prefix(agent, source_env, observations, actions, seed=seed,
+                              step=step, companions=(target_env,))
         snapshot = _snapshot(source_env, agent)
         if np.array_equal(snapshot["qpos"], target_env.unwrapped.data.qpos):
             raise AssertionError("Target state unexpectedly matches source; restore was not challenged")
@@ -145,10 +114,7 @@ def run(*, checkpoint, bank, output, step):
                          "planner_state": "PASS", "restored_trajectory": "PASS",
                          "cross_condition_restore": "NOT_RUN", "mc_reference": "NOT_RUN"},
               "runtime_seconds": time.perf_counter()-started}
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x") as stream:
-        json.dump(result, stream, indent=2, sort_keys=True, allow_nan=False)
-        stream.write("\n")
+    write_result(output, result)
     return result
 
 

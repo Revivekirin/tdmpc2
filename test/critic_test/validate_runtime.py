@@ -3,51 +3,26 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 
-from .audit import ROOT
 from .collect_trajectory_bank import digest
+from .common.validation import verified_trajectory, load_frozen_agent, make_environment, write_result
 
 
 def run(*, checkpoint, bank, output):
     import numpy as np
     import torch
 
-    sys.path.insert(0, str(ROOT / "tdmpc2"))
-    from envs.nsgym.halfcheetah import HalfCheetah
-    from envs.nsgym.severity import SeverityHalfCheetah
-    from research.dynamics_shift.checkpoint_control_runner import load_agent
-    from research.dynamics_shift.evaluation_bank import bank_index, bank_provenance, load_trajectory
     from .common.critic_adapter import inspect_critic, target_decomposition
 
-    checkpoint, bank, output = Path(checkpoint).resolve(strict=True), Path(bank).resolve(strict=True), Path(output)
-    metadata = json.loads((checkpoint / "metadata.json").read_text())
-    model_hash = digest(checkpoint / "model.pt")
-    if metadata.get("model_sha256") != model_hash:
-        raise ValueError("Checkpoint hash differs from metadata")
-    provenance = bank_provenance(bank)
-    if provenance["expected_checkpoint_sha256"] != model_hash:
-        raise ValueError("Bank/checkpoint provenance mismatch")
-    manifest = json.loads((bank / "manifest.json").read_text())
-    index = bank_index(bank)
-    if not index:
-        raise ValueError("Empty trajectory bank")
-    record = index[0]
-    trajectory = load_trajectory(bank, record)
-    with np.load(bank / record["file"], allow_pickle=False) as source:
-        rewards = source["rewards"].copy()
-        terminated = source["terminated"].copy()
-        truncated = source["truncated"].copy()
-    observations, actions = trajectory["observations"], trajectory["actions"]
-    if len(rewards) != len(actions) or len(terminated) != len(actions) or len(truncated) != len(actions):
-        raise ValueError("Trajectory reward/terminal indexing mismatch")
-    if not torch.cuda.is_available():
-        raise RuntimeError("Original TD-MPC2 checkpoint requires CUDA")
+    data = verified_trajectory(checkpoint, bank)
+    checkpoint, bank, record = data["checkpoint"], data["bank"], data["record"]
+    model_hash = data["model_hash"]
+    observations, actions = data["observations"], data["actions"]
+    rewards, terminated, truncated = data["rewards"], data["terminated"], data["truncated"]
     started = time.perf_counter()
-    agent = load_agent(checkpoint / "model.pt", checkpoint)
-    agent.model.eval()
+    agent = load_frozen_agent(checkpoint)
     device = agent.device
     with torch.no_grad():
         obs = torch.as_tensor(observations[:1], dtype=torch.float32, device=device)
@@ -68,17 +43,8 @@ def run(*, checkpoint, bank, output):
             raise AssertionError("Planner pair mean outside decoded Q ensemble")
         if not torch.isfinite(td["actual_td_target"]).all():
             raise AssertionError("Nonfinite TD target")
-    condition = record["condition"]
-    seed = int(record["seed"])
-    horizon = int(manifest["horizon"])
-    if condition["schedule"] == "nominal":
-        environment = HalfCheetah(mode="nominal", seed=seed, max_episode_steps=horizon)
-    elif condition["schedule"] == "fixed":
-        environment = SeverityHalfCheetah(parameter=condition["parameter"],
-            severity=float(condition["severity"]), schedule="fixed", seed=seed,
-            max_episode_steps=horizon)
-    else:
-        raise ValueError("Unsupported bank condition for replay")
+    seed = data["seed"]
+    environment = make_environment(record["condition"], seed, data["horizon"])
     try:
         observation, _ = environment.reset(seed=seed)
         max_observation_error = float(np.max(np.abs(np.asarray(observation, dtype=np.float32)-observations[0])))
@@ -112,10 +78,7 @@ def run(*, checkpoint, bank, output):
                          "arbitrary_snapshot_restore": "NOT_RUN", "cross_condition_snapshot_restore": "NOT_RUN",
                          "mc_reference_objective": "NOT_RUN"},
               "runtime_seconds": time.perf_counter()-started}
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x") as stream:
-        json.dump(result, stream, indent=2, sort_keys=True, allow_nan=False)
-        stream.write("\n")
+    write_result(output, result)
     return result
 
 
