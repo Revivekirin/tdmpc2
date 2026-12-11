@@ -85,8 +85,22 @@ def run(*, checkpoint, bank, output, step, reference_horizon, mc_samples,
                 observation, reward, terminated, truncated, _ = environment.step(action)
                 rewards.append(float(reward))
                 observations_after.append(np.asarray(observation, dtype=np.float32).copy())
+            finite = finite_return(rewards, float(agent.discount))
+            with torch.no_grad():
+                final_obs = torch.as_tensor(observation, dtype=torch.float32,
+                                            device=agent.device).unsqueeze(0)
+                final_z = agent.model.encode(final_obs, None)
+                terminal = torch.tensor([[float(terminated)]], dtype=torch.float32,
+                                        device=agent.device)
+                zero_reward = torch.zeros_like(terminal)
+                # Exact repository target: gamma*(1-terminated)*min(two
+                # target-Q heads) with an action sampled from the prior.
+                terminal_td = agent._td_target(final_z, zero_reward, terminal, None)
+                bootstrap_contribution = float(agent.discount)**(len(rewards)-1) * float(terminal_td.item())
             return {"continuation_seed": continuation_seed, "rewards": rewards,
-                    "return": finite_return(rewards, float(agent.discount)),
+                    "return": finite,
+                    "terminal_bootstrap_contribution": bootstrap_contribution,
+                    "terminal_bootstrap_return": finite + bootstrap_contribution,
                     "terminated": bool(terminated), "truncated": bool(truncated),
                     "observations": observations_after}
         finally:
@@ -94,11 +108,13 @@ def run(*, checkpoint, bank, output, step, reference_horizon, mc_samples,
 
     first = continuation(seed + 1000000)
     repeated = continuation(seed + 1000000)
-    if first["rewards"] != repeated["rewards"] or any(
-            not np.array_equal(a, b) for a, b in zip(first["observations"], repeated["observations"])):
+    if (first["rewards"] != repeated["rewards"] or
+        first["terminal_bootstrap_return"] != repeated["terminal_bootstrap_return"] or any(
+            not np.array_equal(a, b) for a, b in zip(first["observations"], repeated["observations"]))):
         raise AssertionError("Same-seed MC continuation failed to reproduce")
     records = [first] + [continuation(seed + 1000000 + i) for i in range(1, mc_samples)]
     summary = mc_summary([row["return"] for row in records])
+    bootstrap_summary = mc_summary([row["terminal_bootstrap_return"] for row in records])
     result = {"status": "PASS", "scope": "finite_horizon_mc_reference_mechanics",
               "checkpoint_sha256": data["model_hash"],
               "bank_file_sha256": data["record"]["sha256"],
@@ -111,10 +127,13 @@ def run(*, checkpoint, bank, output, step, reference_horizon, mc_samples,
               "mc_samples": summary["mc_samples"],
               "q_reference": summary["q_reference"],
               "mc_standard_error": summary["mc_standard_error"],
+              "q_reference_terminal_bootstrap": bootstrap_summary["q_reference"],
+              "terminal_bootstrap_standard_error": bootstrap_summary["mc_standard_error"],
               "rollouts": [{k: v for k, v in row.items() if k != "observations"} for row in records],
               "checks": {"same_start_state_and_action": "PASS", "same_seed_replay": "PASS",
                          "independent_continuation_seeds": "PASS",
-                         "terminal_bootstrap_reference": "NOT_RUN",
+                         "terminal_bootstrap_reference": "PASS",
+                         "bootstrap_uses_repository_td_target": "PASS",
                          "td_objective_alignment": "NOT_RUN"},
               "runtime_seconds": time.perf_counter()-started}
     write_result(output, result)
